@@ -19,6 +19,25 @@
 
 REG.instances = {
   // 顺序即下拉框顺序:P 系优先,同系内越新越前;G 系在后。
+  // 2026-12-01 GA(What's New「Amazon EC2 P7-VeraRubin UltraServers and P7-Rubin instances are now generally available」),仅 us-west-2。
+  // 显存:describe-instance-types(us-west-2,2026-12-02)每卡 254688 MiB = 248.7 GiB —— 比 B300 的 275040 MiB 还少。
+  //   AWS 产品页印「2,016 GB HBM4」(÷8 = 252)、NVIDIA HGX 页印「2 TB」,两者与 API 都对不上;按 ADR-0006 取 API,差异只记录。
+  // 带宽 / 算力:NVIDIA HGX 页(nvidia.com/en-us/data-center/hgx/)HGX Rubin NVL8 那一列,2026-12-02 抓取:
+  //   "NVFP4 Training² 270 PFLOPS"、"FP8/FP6 Training² 130 PFLOPS"、"FP16/BF16² 32 PFLOPS"(脚注 2:Dense specification),
+  //   "GPU Memory | Bandwidth  2 TB HBM4 | 130 TB/s"、"NVLink Switch Bandwidth 24 TB/s";整机数 ÷ 8 卡。
+  //   AWS 产品页「270 petaflops of FP4 compute (without sparsity) and 130 TB/s of HBM4 memory bandwidth」与之一致。
+  //   注意 FP8 dense 是 BF16 的 4 倍(不是 Hopper / Blackwell 的 2 倍),按原文照录。
+  //   同页另有一张「Individual GPU」表(35 PFLOPS FP4、22 TB/s、3.6 TB/s NVLink、288 GB)—— 那是 Vera Rubin NVL72 的满规格单卡,不是 HGX 这一档,不用。
+  // 原生 dtype:SGLang Ergo cookbook「MXFP4 and MXFP8 MoE kernels require NVIDIA SM100+ GPUs (Blackwell / Vera Rubin)」,NVIDIA 页写 NVFP4。
+  // 跨域:API NetworkPerformance「6400 Gigabit」、MaximumEfaInterfaces 18;产品页「800 Gbps per GPU, for a total of 6.4 Tbps per instance」,
+  //   没写 EFA 代际(EFAv5 只写在 P7-VeraRubin UltraServer 上),所以 efaGen 只写 EFA。
+  // 目前只进机型目录(首页机型表),不在任何模型的 candidateInstances 里 —— 2026-12-02 用户决定,各模型页暂不支持。
+  "p7-rubin.48xlarge": {
+    gpu: "Rubin", gpusPerInstance: 8, nvlinkDomainGpus: 8, gpuMemMiB: 254688,
+    p2p: { type: "nvswitch", gbs: 3000 }, interDomainGbps: 6400, efaGen: "EFA",
+    nativeDtypes: ["bf16", "fp8", "mxfp4", "nvfp4", "mxfp8"],
+    hbmGBs: 16250, denseTflops: { bf16: 4000, fp8: 16250, fp4: 33750 },
+  },
   "p6-b300.48xlarge": {
     gpu: "B300", gpusPerInstance: 8, nvlinkDomainGpus: 8, gpuMemMiB: 275040,
     p2p: { type: "nvswitch", gbs: 1800 }, interDomainGbps: 6400, efaGen: "EFAv4",
