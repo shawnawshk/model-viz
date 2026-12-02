@@ -81,7 +81,7 @@ EFA 代际（来自 spec 页 / 发布公告，API 不返回代际）：
 | p5en | EFAv3 | 3200 Gbps |
 | p6-b200 | EFAv4 | 3200 Gbps |
 | p6-b300 | EFAv4 | 6400 Gbps |
-| p7-rubin | EFA（代际未公开声明；EFAv5 只写在 P7-VeraRubin UltraServer 上） | 6400 Gbps（800 × 8） |
+| p7-rubin | EFAv4（EC2 用户指南 EFA 页列在「Nitro v6 (EFA v4)」组；EFAv5 只有 P7-VeraRubin UltraServer） | 6400 Gbps（800 × 8） |
 | g7e | EFAv4 | 1600 Gbps |
 | g7 | EFA（代际未公开声明） | 700 Gbps |
 | g6 / g6e | EFA（代际未公开声明） | 100 / 400 Gbps |

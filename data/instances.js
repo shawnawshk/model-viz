@@ -30,11 +30,12 @@ REG.instances = {
   //   同页另有一张「Individual GPU」表(35 PFLOPS FP4、22 TB/s、3.6 TB/s NVLink、288 GB)—— 那是 Vera Rubin NVL72 的满规格单卡,不是 HGX 这一档,不用。
   // 原生 dtype:SGLang Ergo cookbook「MXFP4 and MXFP8 MoE kernels require NVIDIA SM100+ GPUs (Blackwell / Vera Rubin)」,NVIDIA 页写 NVFP4。
   // 跨域:API NetworkPerformance「6400 Gigabit」、MaximumEfaInterfaces 18;产品页「800 Gbps per GPU, for a total of 6.4 Tbps per instance」,
-  //   没写 EFA 代际(EFAv5 只写在 P7-VeraRubin UltraServer 上),所以 efaGen 只写 EFA。
+  //   产品页没写 EFA 代际(EFAv5 只写在 P7-VeraRubin UltraServer 上);EC2 用户指南 EFA 页(docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html)
+  //   「Supported instance types」把 p7-rubin.48xlarge 列在「Nitro v6 (EFA v4)」组(与 p6-b200 / p6-b300 同组),EFA v5 组只有 p7-verarubin / p7n-verarubin。
   // 目前只进机型目录(首页机型表),不在任何模型的 candidateInstances 里 —— 2026-12-02 用户决定,各模型页暂不支持。
   "p7-rubin.48xlarge": {
     gpu: "Rubin", gpusPerInstance: 8, nvlinkDomainGpus: 8, gpuMemMiB: 254688,
-    p2p: { type: "nvswitch", gbs: 3000 }, interDomainGbps: 6400, efaGen: "EFA",
+    p2p: { type: "nvswitch", gbs: 3000 }, interDomainGbps: 6400, efaGen: "EFAv4",
     nativeDtypes: ["bf16", "fp8", "mxfp4", "nvfp4", "mxfp8"],
     hbmGBs: 16250, denseTflops: { bf16: 4000, fp8: 16250, fp4: 33750 },
   },
