@@ -1,4 +1,4 @@
-# AWS GPU 实例规格清单（G5–G7 / P4d–P6）
+# AWS GPU 实例规格清单（G5–G7 / P4d–P7）
 
 ## 这份文件的用途
 
@@ -59,6 +59,7 @@ aws ec2 describe-instance-types --region us-west-2 \
 | p4d / p4de | 600 GB/s | spec 页 |
 | p5 / p5e / p5en（48xlarge） | 900 GB/s | spec 页 |
 | p6-b200 / p6-b300 | 1800 GB/s | spec 页 |
+| p7-rubin | 3000 GB/s | NVIDIA HGX Rubin NVL8「NVLink Switch Bandwidth 24 TB/s」÷ 8（2026-12-02 补） |
 | p5.4xlarge（单卡） | N/A | spec 页 |
 | G5 / G5g / G6 / G6e / Gr6 | 无 | spec 表无 P2P 列 |
 | G7 / G7e 多卡（12xl+） | 无 NVLink，PCIe P2P | spec 页「Yes via PCIe」 |
@@ -80,6 +81,7 @@ EFA 代际（来自 spec 页 / 发布公告，API 不返回代际）：
 | p5en | EFAv3 | 3200 Gbps |
 | p6-b200 | EFAv4 | 3200 Gbps |
 | p6-b300 | EFAv4 | 6400 Gbps |
+| p7-rubin | EFAv4（EC2 用户指南 EFA 页列在「Nitro v6 (EFA v4)」组；EFAv5 只有 P7-VeraRubin UltraServer） | 6400 Gbps（800 × 8） |
 | g7e | EFAv4 | 1600 Gbps |
 | g7 | EFA（代际未公开声明） | 700 Gbps |
 | g6 / g6e | EFA（代际未公开声明） | 100 / 400 Gbps |
@@ -88,7 +90,7 @@ EFA 代际（来自 spec 页 / 发布公告，API 不返回代际）：
 
 ---
 
-## 全量清单（57 行，按实例名排序）
+## 全量清单（58 行，按实例名排序）
 
 `N` = GPU 数（`frac` = 分数卡实例，API 返回 Count 0）
 `EFA#` = `MaximumEfaInterfaces`
@@ -153,6 +155,7 @@ EFA 代际（来自 spec 页 / 发布公告，API 不返回代际）：
 | `p5en.48xlarge` | H200 | 8 | 144384 | 141.0 | 151.4 | 1155072 | ✓ | 16 | 3200 |
 | `p6-b200.48xlarge` | B200 | 8 | 183359 | 179.1 | 192.3 | 1466872 | ✓ | 8 | 3200 |
 | `p6-b300.48xlarge` | B300 | 8 | 275040 | 268.6 | 288.4 | 2200320 | ✓ | 16 | 6400 |
+| `p7-rubin.48xlarge` | Rubin | 8 | 254688 | 248.7 | 267.1 | 2037504 | ✓ | 18 | 6400 |
 
 ---
 
@@ -160,7 +163,7 @@ EFA 代际（来自 spec 页 / 发布公告，API 不返回代际）：
 
 ### 能承载大模型的候选（≥8 卡且有 NVLink）
 
-只有 7 个：
+只有 8 个：
 
 - `p4d.24xlarge`（320 GiB）
 - `p4de.24xlarge`（640 GiB）
@@ -168,6 +171,7 @@ EFA 代际（来自 spec 页 / 发布公告，API 不返回代际）：
 - `p5e` · `p5en.48xlarge`（1128 GiB）
 - `p6-b200`（1433 GiB）
 - `p6-b300`（2149 GiB）
+- `p7-rubin`（1990 GiB，2026-12-02 补；每卡比 B300 少 20 GiB）。目前只进目录，不在任何模型的候选里
 
 G 系列即便是 8 卡（`g6e.48xlarge` 358 GiB、`g7e.48xlarge` 768 GiB），**也没有 NVLink**。卡间只能走 PCIe。因此 G 系列不适合需要高 TP 的模型。G 系列的定位是单卡/少卡推理。
 

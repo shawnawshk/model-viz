@@ -479,3 +479,24 @@ details.assump li { margin-bottom: 11px; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; }
 }
+
+/* 机型不支持当前 expert 格式(ADR-0016 §5):输入处就地标红 + 结果区顶部拦截条;起不来时结果整片变灰 */
+select.fmt-bad { border-color: var(--st-critical); box-shadow: 0 0 0 1px var(--st-critical); }
+select.fmt-warn { border-color: var(--st-warning); box-shadow: 0 0 0 1px var(--st-warning); }
+.fmt-hint { margin-top: 6px; padding: 7px 9px; border-left: 3px solid; border-radius: 4px; font-size: var(--font-small); line-height: 1.6; }
+.fmt-hint.bad { border-color: var(--st-critical); color: var(--st-critical); background: color-mix(in srgb, var(--st-critical) 10%, transparent); }
+.fmt-hint.warn { border-color: var(--st-warning); color: var(--st-warning-ink); background: var(--warning-bg); }
+.fmt-hint button, .fmt-gate button { margin: 6px 6px 0 0; }
+.fmt-gate { margin: 0 0 14px; padding: 15px 17px; border: 1px solid; border-left-width: 4px; border-radius: 7px; font-size: var(--font-ui); line-height: 1.75; }
+.fmt-gate.bad { border-color: var(--st-critical); background: color-mix(in srgb, var(--st-critical) 13%, var(--surface-1)); }
+.fmt-gate.warn { border-color: var(--st-warning); background: var(--warning-bg); }
+.fmt-gate .gt { display: block; font-size: 16px; font-weight: 600; margin-bottom: 4px; }
+.fmt-gate.bad .gt { color: var(--st-critical); }
+.fmt-gate.warn .gt { color: var(--st-warning-ink); }
+.fmt-gate .gd { color: var(--text-secondary); }
+.results.fmt-blocked :is(#banners, #tiles, .memory-panel, .twocol, .roof-panel) { opacity: .32; filter: grayscale(1); pointer-events: none; user-select: none; }
+.hero-chip { display: inline-block; margin-top: 4px; padding: 3px 8px; border-radius: 4px; font-size: var(--font-small); font-weight: 600; color: var(--st-warning-ink); background: var(--warning-bg); border: 1px solid var(--st-warning); }
+.fmt-split { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 6px 0 8px; }
+.fmt-split > span { padding: 7px 10px; border-radius: 5px; border: 1px solid var(--border); background: var(--surface-1); }
+.fmt-split .ok { border-left: 3px solid var(--st-good); }
+.fmt-split .no { border-left: 3px solid var(--st-warning); }

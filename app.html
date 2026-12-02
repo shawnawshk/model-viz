@@ -18,6 +18,7 @@
 <script src="data/models/deepseek-v4.1-flash.js"></script>
 <script src="data/models/qwen3.8-27b.js"></script>
 <script src="data/models/qwen3.8-flash-next.js"></script>
+<script src="data/models/ergo.js"></script>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body class="analysis">
@@ -106,7 +107,7 @@
       <div class="grow">
         <div class="ctl ctl-full"><label for="util" title="gpu_mem_utilization"><span data-en="GPU memory utilization">显存利用率</span> <span id="utillab"></span></label><input type="range" id="util" min="70" max="100" step="1"></div>
         <!-- dense 模型(ADR-0012)没有 expert 桶:EP 与 expert 权重两个控件整个隐藏,「非 expert 权重」改叫「权重」 -->
-        <div class="ctl ctl-full" id="expFmtCtl"><label for="expFmt"><span data-en="Expert weights">expert 权重</span> <span id="expFmtLab"></span></label><select id="expFmt"></select></div>
+        <div class="ctl ctl-full" id="expFmtCtl"><label for="expFmt"><span data-en="Expert weights">expert 权重</span> <span id="expFmtLab"></span></label><select id="expFmt"></select><div class="fmt-hint" id="expFmtHint" hidden></div></div>
         <div class="ctl ctl-full"><label for="prec"><span id="precName" data-en="Non-expert weights">非 expert 权重</span> <span id="precLab"></span></label><select id="prec"></select></div>
         <!-- KV dtype 通常是引擎启动参数(ADR-0007),但也有模型把它写死在架构里(ADR-0009 §3)
              —— 那种情况下整个控件隐藏,因为它不是用户能选的东西。 -->
@@ -117,6 +118,9 @@
     </section>
   </aside>
   <div class="results" id="analysis-results">
+
+  <!-- 机型不支持当前 expert 格式时的拦截条(ADR-0016 §5):放在结果区最上面,起不来时下面整片变灰 -->
+  <div class="fmt-gate" id="fmtGate" hidden></div>
 
   <div class="banners" id="banners"></div>
 
@@ -144,7 +148,7 @@
 
   <!-- ADR-0010:decode 每步耗时的 roofline 下界。与显存图共用同一组输入(切分、并发、上下文、dtype),
        但「上下文长度」在这里读作「每请求当前长度」,不是容量规划里的「最大长度」。 -->
-  <div class="panel" style="margin-top:22px">
+  <div class="panel roof-panel" style="margin-top:22px">
     <h3 id="roofhead"></h3>
     <div id="roofactions"></div>
     <details class="roofmath" id="roofmath" open>
@@ -192,6 +196,7 @@ for (const k of ["blurb", "notes", "indexerAsm", "tpShardedLabel", "tpShardedSho
   if (MD[k] != null) MD[k] = LM(MD, k);
 for (const f of [...MD.kvDtypes, ...(MD.expertFormats || []), ...MD.nonExpertFormats, ...MD.layers]) if (f.label != null) f.label = LM(f, "label");
 for (const p of MD.presets) p.name = LM(p, "name");
+for (const s of Object.values(MD.nonNativeSupport || {})) s.note = LM(s, "note");
 // 静态标记换成当前语言,并接上右上角的语言切换(都必须在第一次 render() 之前)
 I18N.applyStatic();
 I18N.bindSwitcher(document.getElementById("lang"));
@@ -272,6 +277,15 @@ const FAMILY = {
             perTokenFixedBytes: () => 0,
             perReqBytes: g => g.windowSlots * g.windowElems * g.windowBytesPerElem,
             stateShardableByTp: false },
+  // GQA 滑窗层(ADR-0016,Ergo):不持有全局 KV,只存最近 window 个 token 的普通 GQA K/V。
+  // 与上面的 swa 切法相反:存的是 per-head 的 K/V,不是共享 latent → 按 kv head 切(windowShards = min(TP, n_kv_heads)),
+  // 与 gqa 的主 KV 同一个规则。dtype 是层组自己的 windowBytesPerElem,不跟 --kv-cache-dtype(vLLM recipe 用
+  // --kv-cache-dtype-skip-layers sliding_window 让这些层保持 BF16)。字节数按窗口长度计,不含引擎的分页取整。
+  gqa_swa: { perTokenElems: () => 0,
+            perTokenFixedBytes: () => 0,
+            perReqBytes: g => g.window * 2 * g.kvHeads * g.headDim * g.windowBytesPerElem,
+            windowShards: (g, tp) => Math.min(tp, g.kvHeads),
+            stateShardableByTp: false },
   // GQA(ADR-0012):KV 按 kv head 切,不是共享 latent。TP ≤ n_kv_heads 时每卡只存自己那 n_kv/TP 个 head,
   // TP 组合起来恰好一份;TP 超过 n_kv_heads 后每卡至少 1 个 head,于是开始复制 TP/n_kv_heads 份。
   // 这就是 kvShards 钩子存在的原因 —— 复制因子随 TP 变,perTokenElems(g) 的签名不够用。
@@ -323,6 +337,8 @@ const M = {
   layers: MD.totalLayers, moeLayers: MOE.layers, hidden: MD.hidden,
   nExperts: MOE.experts, topk: MOE.topk, sharedExperts: MOE.sharedExperts,
   moeLatent: MOE.latent, moeInter: MOE.inter,
+  // 每个 routed expert 的矩阵数:gated MLP 是 gate + up + down = 3;Ergo 的 ReLU² expert 不带 gate,是 2(ADR-0016)
+  expertMatrices: MOE.matrices || 3,
   dense: !MD.moe,
 };
 // 权重是实测字节(逐张量 safetensors header 求和,与 index.json 的 total_size 对账),
@@ -345,33 +361,46 @@ M.totalParams     = M.expertParams + M.nonExpertParams + M.tpShardedParams;
 M.expertBytesPerParam = M.dense ? 0 : M.expertBytesNative / M.expertParams;
 // 带 routed expert 权重的层数。可能大于 moe.layers —— GLM 的 MTP 层也带一整套 288 个专家,
 // 它占显存(算在 expert 桶里),但不参与主干那 45 层的 all-to-all 计数。
-M.expertWeightLayers = M.dense ? 0 : M.expertParams / (M.nExperts * 3 * M.moeLatent * M.moeInter);
+M.expertWeightLayers = M.dense ? 0 : M.expertParams / (M.nExperts * M.expertMatrices * M.moeLatent * M.moeInter);
 
 // 数据文件的内部一致性检查。写错一位数字在页面上完全看不出来,所以在这里硬失败。
 if (M.dense) {
   if (M.expertBytesNative !== 0 || M.expertParams !== 0 || MD.expertFormats)
     throw new Error("dense 模型(没有 moe 块)的 expertBytes / expertParams 必须为 0,且不能有 expertFormats");
 } else if (!Number.isInteger(M.expertWeightLayers))
-  throw new Error(`expertParams 与 moe 结构不吻合:${M.expertParams} ÷ (${M.nExperts}×3×${M.moeLatent}×${M.moeInter})`
+  throw new Error(`expertParams 与 moe 结构不吻合:${M.expertParams} ÷ (${M.nExperts}×${M.expertMatrices}×${M.moeLatent}×${M.moeInter})`
     + ` = ${M.expertWeightLayers},应为整数层数`);
 if (MD.weights.nonExpertBf16Params * MD.nonExpertFormats[0].bf16Bytes + MD.weights.nonExpertFixedBytes
     !== M.nonExpertBytesNative)
   throw new Error(`非 expert 字节拆分不闭合:nonExpertBf16Params × ${MD.nonExpertFormats[0].bf16Bytes}`
     + ` + nonExpertFixedBytes ≠ totalBytes − expertBytes − tpShardedBytes(${M.nonExpertBytesNative})`);
+// 非 expert 里「每卡一份完整副本、不按 TP 切」的子集(ADR-0016,Ergo:shared expert 在每张卡上复制)。
+// 与整桶同样拆成 BF16 参数 + 固定字节,dtype 开关同步作用于它;缺省 0 = 全部按 TP 切(其余模型不变)。
+M.neRepBf16Params = MD.weights.nonExpertReplicatedBf16Params || 0;
+M.neRepFixedBytes = MD.weights.nonExpertReplicatedFixedBytes || 0;
+M.neReplicated = M.neRepBf16Params > 0 || M.neRepFixedBytes > 0;
+if (M.neRepBf16Params > MD.weights.nonExpertBf16Params || M.neRepFixedBytes > MD.weights.nonExpertFixedBytes)
+  throw new Error("nonExpertReplicated* 必须是非 expert 桶的子集(BF16 参数与固定字节各自不超过整桶)");
 
 // 按 family 汇总。kvElemsPerToken 与 dtype 无关(UI 选完再乘);kvFixedBytesPerToken 是
 // 那些走自己 dtype、不受 --kv-cache-dtype 影响的项(DSA 的 indexer key cache、CSA2 的整项)。
 // stateBytesPerReq 与 windowBytesPerReq 都是「只随并发涨」,但前者 ÷TP 后者不 ÷,见 FAMILY 表注释。
 M.kvElemsPerToken = 0; M.kvFixedBytesPerToken = 0;
-M.stateBytesPerReq = 0; M.windowBytesPerReq = 0;
+M.stateBytesPerReq = 0; M.windowBytesPerReq = 0; M.headWindowBytesPerReq = 0;
 for (const g of MD.layers) {
   const f = FAMILY[g.family];
   if (!f) throw new Error("未知 attention family: " + g.family);
   M.kvElemsPerToken       += g.count * f.perTokenElems(g);
   M.kvFixedBytesPerToken  += g.count * (f.perTokenFixedBytes ? f.perTokenFixedBytes(g) : 0);
   const per = g.count * f.perReqBytes(g);
-  if (f.stateShardableByTp) M.stateBytesPerReq += per; else M.windowBytesPerReq += per;
+  // 三类「只随并发涨」:recurrent state ÷TP;共享 latent 的滑窗环不 ÷TP;GQA 滑窗 ÷ min(TP, n_kv_heads)(ADR-0016)
+  if (f.stateShardableByTp) M.stateBytesPerReq += per;
+  else if (f.windowShards) M.headWindowBytesPerReq += per;
+  else M.windowBytesPerReq += per;
 }
+// GQA 滑窗的层组(Ergo 只有一组):单卡份额 = 一份 ÷ min(TP, n_kv_heads)
+const WIN_HEAD_GROUP = MD.layers.find(g => FAMILY[g.family].windowShards);
+const headWindowOnGpu = tp => WIN_HEAD_GROUP ? M.headWindowBytesPerReq / FAMILY[WIN_HEAD_GROUP.family].windowShards(WIN_HEAD_GROUP, tp) : 0;
 
 // 持有全局 KV cache 的那几层 —— 文案用:K3 是「24 个 MLA」,GLM 是「11 个 DSA」,DSv4.1 是「4 个 CSA2」。
 // 判据是「对每 token 字节数有贡献」,不是「元素数 > 0」—— CSA2 的贡献全在 fixedBytes 里。
@@ -395,14 +424,18 @@ const HW = {
   get gpuMem()      { return this.spec.gpuMemMiB * 1024 * 1024; },
   overheadPerGpu: 12 * GIB,
 };
+// 某个 expert 格式在机型上有没有原生张量核支持。词汇见 data/instances.js 的 nativeDtypes(mxfp8 只在 Blackwell 上有)
+const fmtNativeOn = (id, sp = HW.spec) => sp.nativeDtypes.includes(id);
 
 // ADR-0010 需要的数据字段,缺了就当场失败,不让页面静默少一块:
 //   稀疏 family 要有 indexTopk(否则 KV 读取会按全量算,长上下文下高估 20 倍以上);
 //   候选机型要有 hbmGBs 与 denseTflops.bf16(带宽 / 算力两条线的 spec)。
 for (const g of MD.layers) if ((g.family === "dsa" || g.family === "csa2" || g.family === "qsa") && !(g.indexTopk > 0))
   throw new Error(`${g.family} 层组缺 indexTopk(config.json 的 index_topk / indexer_budget)`);
-for (const g of MD.layers) if ((g.family === "gqa" || g.family === "qsa") && !(g.qHeads > 0 && g.kvHeads > 0 && g.headDim > 0))
+for (const g of MD.layers) if ((g.family === "gqa" || g.family === "qsa" || g.family === "gqa_swa") && !(g.qHeads > 0 && g.kvHeads > 0 && g.headDim > 0))
   throw new Error(`${g.family} 层组必须有 qHeads / kvHeads / headDim(config.json 的 num_attention_heads / num_key_value_heads / head_dim)`);
+for (const g of MD.layers) if (g.family === "gqa_swa" && !(g.window > 0 && g.windowBytesPerElem > 0))
+  throw new Error("gqa_swa 层组必须有 window / windowBytesPerElem(config.json 的滑窗长度 / 引擎存这些层的 dtype)");
 for (const g of MD.layers) if (g.family === "qsa" && !(g.indexerElems > 0 && g.indexerBytes > 0 && g.compressRatio > 0))
   throw new Error("qsa 层组必须有 indexerElems / indexerBytes / compressRatio(config.json 的 indexer_head_dim / 引擎的 indexer dtype / indexer_compress_ratio)");
 
@@ -426,7 +459,7 @@ M.gqa = !!KV_HEAD_GROUP;
 function headSplitIssues(tp) {
   const out = [];
   for (const g of MD.layers) {
-    if (FAMILY[g.family].kvShards) {
+    if (FAMILY[g.family].kvShards || FAMILY[g.family].windowShards) {
       if (g.qHeads % tp !== 0) out.push(L(`${g.qHeads} 个 q head`, `${g.qHeads} q heads`));
       if (g.kvHeads % tp !== 0 && tp % g.kvHeads !== 0) out.push(L(`${g.kvHeads} 个 kv head`, `${g.kvHeads} kv heads`));
     }
@@ -435,7 +468,7 @@ function headSplitIssues(tp) {
       if (g.kHeads % tp !== 0) out.push(L(`${g.kHeads} 个线性注意力 k head`, `${g.kHeads} linear-attention k heads`));
     }
   }
-  return out;
+  return [...new Set(out)];   // Ergo 的全局层与滑窗层 head 数相同,同一句不重复
 }
 // dense 模型只有一桶权重,「非 expert」这个限定词没有意义
 const NE_LABEL = M.dense ? L("权重", "weights") : L("非 expert 权重", "non-expert weights");
@@ -540,8 +573,10 @@ function compute() {
   const expertBytesTotal = expertNative ? M.expertBytesNative
                                         : M.expertParams * expFmt.bytesPerParam;
 
-  // 每 GPU:非 expert 权重按 PP 切层、再按 TP 切矩阵;DP 维度上是复制
-  const attn   = nonExpertBytes / S.pp / S.tp;
+  // 每 GPU:非 expert 权重按 PP 切层、再按 TP 切矩阵;DP 维度上是复制。
+  // 其中「每卡一份」的子集(ADR-0016,Ergo 的 shared expert 等)只 ÷PP 不 ÷TP;其余模型这一项为 0
+  const neRep  = M.neRepBf16Params * neFmt.bf16Bytes + M.neRepFixedBytes;
+  const attn   = (nonExpertBytes - neRep) / S.pp / S.tp + neRep / S.pp;
   // 每 GPU:expert bank 按 PP 切层、再按 EP 分专家;stage 内 EP 不足则复制
   const expert = expertBytesTotal / S.pp / S.ep;
   // 每 GPU:按行切的查表(engram / n-gram 表)。常驻时只 ÷TP,**不 ÷PP** —— 它挂在少数几层上,PP 不会把它摊开,
@@ -572,7 +607,8 @@ function compute() {
   // 两项都与上下文长度无关、只随并发涨,但 ÷TP 行为相反:
   //   recurrent state(KDA)是 per-head 的,TP 能真正切开;
   //   SWA 环形 buffer 存的是所有 head 共享的 latent,每张卡一份完整副本 —— 不能除 TP。
-  const statePerReq = M.stateBytesPerReq / S.tp / S.pp + M.windowBytesPerReq / S.pp;
+  //   GQA 滑窗(ADR-0016)存的是 per-head K/V,按 kv head 切,÷ min(TP, n_kv_heads)。
+  const statePerReq = M.stateBytesPerReq / S.tp / S.pp + M.windowBytesPerReq / S.pp + headWindowOnGpu(S.tp) / S.pp;
   const perReq = kvPerReq + statePerReq;
   // 当前请求尽量均匀地整路分给各 DP rank。峰值 GPU 在多拿余数请求的 rank 上。
   const requestsByDp = distributeRequests(conc, S.dp);
@@ -630,7 +666,7 @@ function compute() {
   const totalUsed = Object.values(totalBySeries).reduce((a, b) => a + b, 0);
 
   return { W, stage, attn, expert, lookup, oh, kv, state, used, minUsed, free, budget, kvTokens, kvCapacity,
-           expFmt, neFmt, expertNative, expertBytesTotal, nonExpertBytes,
+           expFmt, neFmt, expertNative, expertBytesTotal, nonExpertBytes, neRep,
            kvDt, kvBytesPerToken, kvBytesPerTokenGpu, kvCopies, kvAlt, maxConcAlt, perDpCapacityAlt,
            lookupBytesTotal, lookupHbm, maxConcLookupAlt,
            conc, ctx, kvPerReq, statePerReq, perReq, maxConc, continuousMaxConc, perDpCapacity,
@@ -705,7 +741,7 @@ function syncOptions(changed) {
   fillSelect(document.getElementById("ep"), epOpts, S.ep);
   const eSel = document.getElementById("expFmt");
   eSel.innerHTML = (MD.expertFormats || []).map(f =>
-    `<option value="${f.id}"${f.id === S.expFmt ? " selected" : ""}>${f.label}</option>`).join("");
+    `<option value="${f.id}"${f.id === S.expFmt ? " selected" : ""}>${f.label}${fmtNativeOn(f.id) ? "" : L(` ✗ ${HW.spec.gpu} 无原生`, ` ✗ not native on ${HW.spec.gpu}`)}</option>`).join("");
   const nSel = document.getElementById("prec");
   nSel.innerHTML = MD.nonExpertFormats.map(f =>
     `<option value="${f.id}"${f.id === S.neFmt ? " selected" : ""}>${f.label}</option>`).join("");
@@ -757,6 +793,56 @@ function syncLoadLabels() {
 }
 
 // ---------------- 校验 ----------------
+// 机型不支持当前选的 expert 格式(ADR-0016 §5):null = 没问题;否则给出原因、本机原生支持的格式、原生支持当前格式的其他候选机型。
+// 模型可在 nonNativeSupport[格式] 里写这台机器上引擎的实际出路(一手件);runs:false = 起不来。
+function fmtIssue(C) {
+  if (M.dense || fmtNativeOn(C.expFmt.id)) return null;
+  const id = C.expFmt.id.toUpperCase(), sup = (MD.nonNativeSupport || {})[C.expFmt.id];
+  const fb = HW.spec.nativeDtypes.includes("fp8") ? "FP8" : "BF16";
+  return {
+    id, sup, blocked: !!(sup && sup.runs === false),
+    via: sup && sup.via, compute: sup && sup.computeDtype,
+    ok: MD.expertFormats.filter(f => fmtNativeOn(f.id)),
+    // 非原生但引擎有 fallback 能跑的格式(Ergo:H200 上的 MXFP4 走 Marlin)—— 起不来时也给出这条退路
+    fallback: MD.expertFormats.filter(f => f.id !== C.expFmt.id && !fmtNativeOn(f.id) && ((MD.nonNativeSupport || {})[f.id] || {}).runs === true),
+    okInst: MD.candidateInstances.filter(i => i !== S.instId && REG.instances[i].nativeDtypes.includes(C.expFmt.id)),
+    how: sup ? sup.note
+      : L(`引擎只能 on-the-fly 把它反量化到 ${fb} 再算(显存按 ${id} 算,就是本页当前的 ${fgib(C.expertBytesTotal)} GiB),拿不到这个格式的张量核加速,kernel 成熟度是实际风险。`,
+          `The engine can only dequantize it to ${fb} on the fly (memory stays at ${id}, the ${fgib(C.expertBytesTotal)} GiB the page shows now); there is no tensor-core speed-up for this format, and kernel maturity is a real risk.`),
+  };
+}
+const fmtButtons = I => I.ok.map(f => `<button type="button" class="ra-apply" data-set-expfmt="${f.id}">${L(`切到 ${f.label}`, `Switch to ${f.label}`)}</button>`).join("");
+const instButtons = I => I.okInst.map(i => `<button type="button" class="ra-apply" data-set-inst="${i}">${L(`换 ${i}`, `Switch to ${i}`)}</button>`).join("");
+function renderFmtGate(C) {
+  const I = fmtIssue(C), gate = document.getElementById("fmtGate"), hint = document.getElementById("expFmtHint");
+  const sel = document.getElementById("expFmt"), results = document.getElementById("analysis-results");
+  sel.classList.remove("fmt-bad"); sel.classList.remove("fmt-warn"); results.classList.remove("fmt-blocked");
+  if (!I) { gate.hidden = true; gate.innerHTML = ""; hint.hidden = true; hint.innerHTML = ""; return I; }
+  const cls = I.blocked ? "bad" : "warn";
+  sel.classList.add(I.blocked ? "fmt-bad" : "fmt-warn");
+  if (I.blocked) results.classList.add("fmt-blocked");
+  gate.className = `fmt-gate ${cls}`; gate.hidden = false;
+  gate.innerHTML = `<span class="gt">${I.blocked
+      ? L(`✕ ${HW.spec.gpu} 没有 ${I.id} 张量核,这个配置起不来 —— 下面的数字只是机械除法,不要拿来做判断`,
+          `✕ ${HW.spec.gpu} has no ${I.id} tensor cores, so this configuration does not start — the numbers below are plain division; do not base decisions on them`)
+      : L(`! 非原生:${HW.spec.gpu} 没有 ${I.id} 张量核,这里走的是${I.via ? ` ${I.via} ` : "引擎的"}软件 fallback —— 能跑,但不是原生`,
+          `! Not native: ${HW.spec.gpu} has no ${I.id} tensor cores; this runs on ${I.via ? `the ${I.via}` : "the engine's"} software fallback — it works, but it is not native`)}</span>`
+    + (I.blocked ? "" : `<span class="fmt-split">`
+        + `<span class="ok">${L(`<b>显存:可信。</b>权重在显存里仍按 ${I.id} 存,下面的显存账与路数照用`, `<b>Memory: reliable.</b> Weights stay ${I.id} in memory, so the memory numbers and concurrency below hold`)}</span>`
+        + `<span class="no">${L(`<b>速度:打折。</b>计算时解压成 ${(I.compute || "bf16").toUpperCase()} 再乘,拿不到 ${I.id} 张量核的加速;roofline 已按 ${(I.compute || "bf16").toUpperCase()} 算力算`, `<b>Speed: discounted.</b> Weights are unpacked to ${(I.compute || "bf16").toUpperCase()} for the multiply, with no ${I.id} tensor-core speed-up; the roofline already uses the ${(I.compute || "bf16").toUpperCase()} rate`)}</span>`
+        + `</span>`)
+    + `<span class="gd">${I.how}</span><br>`
+    + (I.ok.length ? L(`<b>本机原生支持:</b>`, `<b>Native on this instance:</b> `) + fmtButtons(I)
+                   : L(`<b>本模型的 expert 格式里没有一档是 ${HW.spec.gpu} 原生支持的。</b>`, `<b>None of this model's expert formats is native on ${HW.spec.gpu}.</b>`))
+    + (I.fallback.length ? `<br>${L(`<b>本机靠引擎 fallback 能跑:</b>`, `<b>Runs on this instance via engine fallback:</b> `)}${I.fallback.map(f => `<button type="button" class="ra-apply" data-set-expfmt="${f.id}">${L(`切到 ${f.label}`, `Switch to ${f.label}`)}</button>`).join("")}` : "")
+    + (I.okInst.length ? `<br>${L(`<b>原生支持 ${I.id} 的机型:</b>`, `<b>Instance types with native ${I.id}:</b> `)}${instButtons(I)}` : "");
+  hint.className = `fmt-hint ${cls}`; hint.hidden = false;
+  hint.innerHTML = (I.blocked ? L(`✕ ${HW.spec.gpu} 上起不来`, `✕ Does not start on ${HW.spec.gpu}`)
+                              : L(`! 非原生:${I.via || "软件"} fallback(显存可信,速度打折)`, `! Not native: ${I.via || "software"} fallback (memory reliable, speed discounted)`))
+    + (I.ok.length ? "<br>" + fmtButtons(I) : "");
+  return I;
+}
+
 function banners(C) {
   const out = [];
   const fits = C.used <= C.budget;
@@ -826,7 +912,6 @@ function banners(C) {
   }
 
   // 量化格式 × 机型原生 dtype:三种情况后果完全不同(ADR-0005 §3 的明确破例)
-  const instHasNative = HW.spec.nativeDtypes.includes(MD.quantFormat);
   if (!C.expertNative) {
     // 用户主动把 expert 重量化了 —— 这不是模型的原生形态。
     // measured 的那一档是官方另发的 checkpoint(GLM-5.3-BF16、Qwen3.8-Flash-Next-FP8),字节数逐张量实测;
@@ -847,18 +932,9 @@ function banners(C) {
       + (C.expFmt.measured
         ? L(`这一档的字节数来自官方 checkpoint 逐张量实测,不是推算。`, `The bytes for this option are measured tensor by tensor on the official checkpoint, not extrapolated.`)
         : L(`此格式下的字节数是<b>按参数量推算</b>的,不是实测值。`, `The bytes for this format are <b>extrapolated from the parameter count</b>, not measured.`))]);
-  } else if (!instHasNative) {
-    const fb = HW.spec.nativeDtypes.includes("fp8") ? "FP8" : "BF16";
-    out.push(["warning", "!", L(`${HW.spec.gpu} 无原生 ${MD.quantFormat.toUpperCase()}`, `${HW.spec.gpu} has no native ${MD.quantFormat.toUpperCase()}`),
-      L(`引擎有两条出路,<b>显存后果相反</b>:(a) 保持 4bit 在显存里、on-the-fly dequant 到 ${fb}`
-      + ` —— 就是本页当前算的 ${fgib(C.expertBytesTotal)} GiB,省显存但拿不到算力加速,且 kernel 成熟度是实际风险;`
-      + `(b) 直接把权重物化成 ${fb} —— 拿到原生张量核,但显存也省不到了。`
-      + `想看 (b) 的账,把上面的「expert 权重」切成 ${fb}。`,
-        `The engine has two ways out, with <b>opposite memory consequences</b>: (a) keep 4-bit weights in memory and dequantize to ${fb} on the fly`
-      + ` — this is the ${fgib(C.expertBytesTotal)} GiB the page shows now; it saves memory but gets no compute speed-up, and kernel maturity is a real risk; `
-      + `(b) materialize the weights as ${fb} — native tensor cores, but no memory saving. `
-      + `To see the numbers for (b), switch "Expert weights" above to ${fb}.`)]);
   }
+
+  // 机型不支持当前 expert 格式那一条不在 banner 列表里:它改走结果区顶部的拦截条 + 输入处的就地提示(fmtIssue / renderFmtGate,ADR-0016 §5)
 
   // 按 TP 切的查表放在哪(ADR-0013):它能翻转整页结论,所以反事实必须与结论同屏(ADR-0004)。
   // 与 KV dtype 那条同一个口径:默认档(= vLLM 默认)是 info,非默认档是 warning。
@@ -953,7 +1029,7 @@ function banners(C) {
     + `There are no experts to share, so DP has one trade: one more copy of the weights for one more independent KV pool — whether it pays depends on the KV replication factor, see the GQA item above.`)]);
   else if (S.dp > 1) out.push(["info", "→", L(`DP=${S.dp}:复制 ${(100 * (M.nonExpertParams + M.tpShardedParams) / M.totalParams).toFixed(1)}% 的参数,共用 ${(100 * M.expertParams / M.totalParams).toFixed(1)}%`,
                                               `DP=${S.dp}: replicates ${(100 * (M.nonExpertParams + M.tpShardedParams) / M.totalParams).toFixed(1)}% of the parameters, shares ${(100 * M.expertParams / M.totalParams).toFixed(1)}%`),
-    L(`非 expert 权重存 ${S.dp} 份 = ${fgib(C.totalAttnStored)} GiB`, `Non-expert weights are stored ${S.dp} times = ${fgib(C.totalAttnStored)} GiB`)
+    (M.neReplicated ? L(`非 expert 权重集群合计 ${fgib(C.totalAttnStored)} GiB(按 TP 切的部分存 ${S.dp} 份,每卡一份的 ${fgib(C.neRep / S.pp)} GiB 存 ${C.W / S.pp} 份)`, `Non-expert weights total ${fgib(C.totalAttnStored)} GiB across the cluster (the TP-split part stored ${S.dp} times, the per-GPU ${fgib(C.neRep / S.pp)} GiB stored ${C.W / S.pp} times)`) : L(`非 expert 权重存 ${S.dp} 份 = ${fgib(C.totalAttnStored)} GiB`, `Non-expert weights are stored ${S.dp} times = ${fgib(C.totalAttnStored)} GiB`))
     + (C.lookup > 0 ? L(`,${LOOKUP_SHORT}也存 ${S.dp} 份 = ${fgib(C.totalLookupStored)} GiB(常驻时它按 TP 切、按 DP 复制,所以 DP 越大越贵)`,
                         `, the ${LOOKUP_SHORT} is also stored ${S.dp} times = ${fgib(C.totalLookupStored)} GiB (when resident it is sharded by TP and replicated by DP, so more DP costs more)`) : "")
     + L(`;expert bank 全集群只有 ${C.expertBankCopies} 份。没有任何一台机器持有完整模型 —— 每过一层 MoE,token 必须离开本 NVLink 域去找专家。`,
@@ -966,13 +1042,16 @@ function banners(C) {
 // 「只随并发涨」那一档在不同模型上是不同的东西(GLM 是 KDA recurrent state,
 // DSv4.1 是 SWA 环形 buffer),所以标题不写死其中任何一个。
 const STATE_LABEL = M.stateBytesPerReq && M.windowBytesPerReq ? L("recurrent state + 滑窗 buffer", "recurrent state + sliding-window buffer")
-                  : M.windowBytesPerReq ? L("滑窗环形 buffer", "sliding-window ring buffer") : "recurrent state";
+                  : M.windowBytesPerReq ? L("滑窗环形 buffer", "sliding-window ring buffer")
+                  : M.headWindowBytesPerReq ? L("滑窗层 KV", "sliding-window layer KV") : "recurrent state";
 const SERIES = [
   { key: "attn",   cls: "s-attn",   varName: "--series-attn",
     label: M.dense ? L("权重(dense:attention / MLP / embed / lm_head / vision / MTP)", "Weights (dense: attention / MLP / embed / lm_head / vision / MTP)")
                    : L("非 expert 权重(attention / shared expert / dense / embed)", "Non-expert weights (attention / shared expert / dense / embed)"), pv: "s",
-    pvNote: L(`实测:${M.dense ? "全部张量" : `总字节 − routed expert 字节${M.tpShardedBytes ? " − 查表字节" : ""}`} = ${fint(M.nonExpertBytesNative)} B;其中 BF16 ${fint(MD.weights.nonExpertBf16Params)} 参数可切 dtype,余下 ${fint(MD.weights.nonExpertFixedBytes)} B(${MD.nonExpertFixedDesc || "F32 norms + 原生 FP8 模块"})固定`,
-              `Measured: ${M.dense ? "all tensors" : `total bytes − routed expert bytes${M.tpShardedBytes ? " − lookup-table bytes" : ""}`} = ${fint(M.nonExpertBytesNative)} B; of which ${fint(MD.weights.nonExpertBf16Params)} BF16 params can switch dtype and the remaining ${fint(MD.weights.nonExpertFixedBytes)} B (${MD.nonExpertFixedDesc || "F32 norms + native FP8 modules"}) are fixed`) },
+    pvNote: L(`实测:${M.dense ? "全部张量" : `总字节 − routed expert 字节${M.tpShardedBytes ? " − 查表字节" : ""}`} = ${fint(M.nonExpertBytesNative)} B;其中 BF16 ${fint(MD.weights.nonExpertBf16Params)} 参数可切 dtype,余下 ${fint(MD.weights.nonExpertFixedBytes)} B(${MD.nonExpertFixedDesc || "F32 norms + 原生 FP8 模块"})固定`
+              + (M.neReplicated ? `。其中 ${fint(M.neRepBf16Params * 2 + M.neRepFixedBytes)} B(${MD.nonExpertReplicatedDesc})每卡一份、不按 TP 切 —— 这是引擎实现,按 recipe 实测反推,属估算` : ""),
+              `Measured: ${M.dense ? "all tensors" : `total bytes − routed expert bytes${M.tpShardedBytes ? " − lookup-table bytes" : ""}`} = ${fint(M.nonExpertBytesNative)} B; of which ${fint(MD.weights.nonExpertBf16Params)} BF16 params can switch dtype and the remaining ${fint(MD.weights.nonExpertFixedBytes)} B (${MD.nonExpertFixedDesc || "F32 norms + native FP8 modules"}) are fixed`
+              + (M.neReplicated ? `. Of these, ${fint(M.neRepBf16Params * 2 + M.neRepFixedBytes)} B (${MD.nonExpertReplicatedDescEn}) sit on every GPU in full and are not split by TP — an engine implementation detail, backed out from a recipe measurement, so estimated` : "")) },
   // dense 模型(ADR-0012)没有这一桶:整条 series 不出现,图例 / 表格 / 色块都不留一个 0 行
   ...(M.dense ? [] : [{ key: "expert", cls: "s-expert", varName: "--series-expert", label: L("routed expert 权重", "Routed expert weights"), pv: "s",
     pvNote: L(`实测:${fint(M.expertBytesNative)} B ÷ 逻辑参数量 ${fint(M.expertParams)} = ${M.expertBytesPerParam} B/参数,与 ${MD.quantFormat.toUpperCase()}+block scale 的理论值吻合`,
@@ -990,7 +1069,7 @@ const SERIES = [
     pvNote: MD.kvDtypeFixed ? L("字节数由参考实现的量化调用直接给出,不是引擎选项", "Bytes come straight from the quantization calls of the reference implementation, not an engine option")
                             : L("元素数由 config.json 推导;字节数取决于引擎的 --kv-cache-dtype", "Element count derived from config.json; bytes depend on the engine's --kv-cache-dtype") },
   // GLM-5.3 是第一个既没有 recurrent state 也没有滑窗环的模型:这一档整条 series 不出现(同 dense 模型的 expert 桶)
-  ...(M.stateBytesPerReq || M.windowBytesPerReq ? [{ key: "state",  cls: "s-kda",    varName: "--series-kda",    label: L(`${STATE_LABEL}(只随并发涨)`, `${STATE_LABEL} (grows with concurrency only)`), short: STATE_LABEL, pv: "e",
+  ...(M.stateBytesPerReq || M.windowBytesPerReq || M.headWindowBytesPerReq ? [{ key: "state",  cls: "s-kda",    varName: "--series-kda",    label: L(`${STATE_LABEL}(只随并发涨)`, `${STATE_LABEL} (grows with concurrency only)`), short: STATE_LABEL, pv: "e",
     pvNote: MD.stateNote || L("结构由 config 推导,但 state dtype 假设为 FP32(若引擎用 BF16 则减半)", "Shape derived from config, but the state dtype is assumed FP32 (half if the engine uses BF16)") }] : []),
   // pv 仍是「猜测」:页面用的 12 GiB 本身不是实测值。但 2026-09-16 已有一档实测
   // (docs/measurements.md M-001),所以 pvNote 里不能再写「无实测依据」——那句已被证伪。
@@ -1054,6 +1133,20 @@ function render() {
     + `its storage dtype is an assumption (the reference implementation allocates BF16, but a comment says the values are FP8; half if the engine stores FP8). `
     + `It does <b>not</b> depend on context length, so it dominates at short context — it equals the KV at about `
     + `${fint(Math.round(M.windowBytesPerReq / C.kvBytesPerToken))} tokens`));
+  if (M.headWindowBytesPerReq) asm.push(L(
+    `滑窗层的 KV 按 <b>${WIN_HEAD_GROUP.window} token × BF16</b> 计(${(M.headWindowBytesPerReq / 1048576).toFixed(0)} MiB/请求/份),`
+    + `<b>不跟上面的 KV dtype 开关走</b>:vLLM recipe 开 FP8 KV 时用 <code>--kv-cache-dtype-skip-layers sliding_window</code> 让这些层保持 BF16。`
+    + `两个引擎都按块 / 按池分配,不是正好 ${WIN_HEAD_GROUP.window} 个 token —— SGLang 的滑窗池大小由 <code>--swa-full-tokens-ratio</code> 定(默认 0.8,长上下文 cookbook 建议 0.03),`
+    + `所以这一项是下限`,
+    `the sliding-window layers' KV is counted as <b>${WIN_HEAD_GROUP.window} tokens × BF16</b> (${(M.headWindowBytesPerReq / 1048576).toFixed(0)} MiB per request per copy) `
+    + `and <b>does not follow the KV dtype switch above</b>: with FP8 KV the vLLM recipe keeps these layers in BF16 via <code>--kv-cache-dtype-skip-layers sliding_window</code>. `
+    + `Both engines allocate in blocks / pools, not exactly ${WIN_HEAD_GROUP.window} tokens — SGLang sizes the window pool with <code>--swa-full-tokens-ratio</code> (default 0.8; the cookbook suggests 0.03 for long context), `
+    + `so this term is a lower bound`));
+  if (M.neReplicated) asm.push(L(
+    `${NE_LABEL}里有 <b>${fgib(C.neRep)} GiB</b>(${MD.nonExpertReplicatedDesc})按<b>每卡一份完整副本</b>计、不按 TP 切。`
+    + `shared expert 那部分有 recipe 原文依据,另两项是用 recipe 实测的「加载后每卡 157.8 GiB」反推的`,
+    `<b>${fgib(C.neRep)} GiB</b> of the ${NE_LABEL} (${MD.nonExpertReplicatedDescEn}) are counted as <b>a full copy on every GPU</b>, not split by TP. `
+    + `The shared-expert part is stated in the recipe; the other two are backed out from the recipe's measured "157.8 GiB per GPU after load"`));
   // 后半句(依据有多硬、反事实是多少)按模型各写各的:GLM-5.3-Flash 的池化方式没有一手依据,
   // GLM-5.3 / Qwen3.8-Flash-Next 的布局来自 vLLM 源码 —— 不能共用一句。
   if (M.kvFixedBytesPerToken && !MD.kvDtypeFixed) asm.push(
@@ -1080,6 +1173,7 @@ function render() {
   document.getElementById("lookupLab").textContent = M.tpShardedBytes ? L(`= ${fgib(C.lookup)} GiB/卡`, `= ${fgib(C.lookup)} GiB/GPU`) : "";
 
   // banners
+  const fmtI = renderFmtGate(C);   // 必须在 banners 之前:它决定结果区要不要整片变灰
   document.getElementById("banners").innerHTML = banners(C).map(([lvl, ico, t, d]) =>
     `<div class="banner b-${lvl}"><span class="ico">${ico}</span><span class="bt">${t}</span><span class="bd">${d}</span></div>`).join("");
 
@@ -1095,19 +1189,20 @@ function render() {
     <div class="tile hero">
       <div class="tl">${L(`${fctx(C.ctx)} 上下文下的最大并发`, `Max concurrency at ${fctx(C.ctx)} context`)}</div>
       <div class="tv">${C.maxConc}<span class="tu">${L("路", "reqs")}</span></div>
+      ${fmtI ? `<span class="hero-chip">${fmtI.blocked ? L(`✕ ${HW.spec.gpu} 上起不来,只是机械除法`, `✕ Does not start on ${HW.spec.gpu}; plain division`) : L(`! 非原生 ${fmtI.id}:${fmtI.via || "软件"} fallback · 显存可信 · 速度按 ${(fmtI.compute || "bf16").toUpperCase()}`, `! Not native ${fmtI.id}: ${fmtI.via || "software"} fallback · memory reliable · speed at ${(fmtI.compute || "bf16").toUpperCase()}`)}</span>` : ""}
       <details class="tile-detail"><summary>${L("容量与 KV 分配说明", "Capacity and KV allocation")}</summary>
       <div class="td">${L(`= ${ftok(C.kvCapacity)} 个 full-context tokens · ${packingNote}<br>
         每路请求在所属 DP 组的每张卡吃 ${(C.perReq / 1e6).toFixed(1)} MB
         ${C.statePerReq ? `(KV ${(C.kvPerReq / 1e6).toFixed(1)} + ${STATE_LABEL} ${(C.statePerReq / 1e6).toFixed(1)})` : "(全是 KV,本模型没有每请求固定的 state)"}<br>
         当前设的 <b>${fint(C.conc)}</b> 路 ${fctx(C.ctx)} ${fits ? "装得下" : "<b style=\"color:var(--st-critical)\">装不下</b>"},
         ${M.gqa ? (C.kvCopies > 1 ? `KV 每 token 被复制 <b>${fsig(C.kvCopies)}</b> 份(TP ${S.tp} ÷ n_kv_heads)` : `KV 按 kv head 切开,TP 组内<b>不复制</b>`)
-                : `KV 每 token 被复制 <b>${S.tp}</b> 份(TP 组内)`},${M.windowBytesPerReq ? `滑窗 buffer 同样复制 <b>${S.tp}</b> 份` : M.stateBytesPerReq ? "state 不复制" : "没有 state"}`,
+                : `KV 每 token 被复制 <b>${S.tp}</b> 份(TP 组内)`},${M.windowBytesPerReq ? `滑窗 buffer 同样复制 <b>${S.tp}</b> 份` : M.headWindowBytesPerReq ? `滑窗层 KV 同样按 kv head 切${C.kvCopies > 1 ? `、复制 <b>${fsig(C.kvCopies)}</b> 份` : ""}` : M.stateBytesPerReq ? "state 不复制" : "没有 state"}`,
         `= ${ftok(C.kvCapacity)} full-context tokens · ${packingNote}<br>
         each request takes ${(C.perReq / 1e6).toFixed(1)} MB on every GPU of its DP group
         ${C.statePerReq ? `(KV ${(C.kvPerReq / 1e6).toFixed(1)} + ${STATE_LABEL} ${(C.statePerReq / 1e6).toFixed(1)})` : "(all KV; this model has no fixed per-request state)"}<br>
         the current <b>${fint(C.conc)}</b> requests at ${fctx(C.ctx)} ${fits ? "fit" : "<b style=\"color:var(--st-critical)\">do not fit</b>"};
         ${M.gqa ? (C.kvCopies > 1 ? `KV is replicated <b>${fsig(C.kvCopies)}</b> times per token (TP ${S.tp} ÷ n_kv_heads)` : `KV is split by kv head, <b>no replication</b> within the TP group`)
-                : `KV is replicated <b>${S.tp}</b> times per token (within the TP group)`}; ${M.windowBytesPerReq ? `the sliding-window buffer is also replicated <b>${S.tp}</b> times` : M.stateBytesPerReq ? "state is not replicated" : "no state"}`)}</div>
+                : `KV is replicated <b>${S.tp}</b> times per token (within the TP group)`}; ${M.windowBytesPerReq ? `the sliding-window buffer is also replicated <b>${S.tp}</b> times` : M.headWindowBytesPerReq ? `the sliding-window layers' KV is split by kv head too${C.kvCopies > 1 ? `, replicated <b>${fsig(C.kvCopies)}</b> times` : ""}` : M.stateBytesPerReq ? "state is not replicated" : "no state"}`)}</div>
       </details>
     </div>
     <div class="tile">
@@ -1119,7 +1214,7 @@ function render() {
     <div class="tile">
       <div class="tl">${L("集群权重总存量", "Cluster weight storage")}</div>
       <div class="tv">${(gib(C.totalAttnStored + C.totalExpertStored + C.totalLookupStored) / 1024).toFixed(2)}<span class="tu">TiB</span></div>
-      <div class="td">${L(`${NE_LABEL} ${fgib(C.totalAttnStored)} GiB(${S.dp} 份)`, `${NE_LABEL} ${fgib(C.totalAttnStored)} GiB (${S.dp} cop${S.dp === 1 ? "y" : "ies"})`)}${M.dense ? "" : ` + expert ${fgib(C.totalExpertStored)} GiB`}${M.tpShardedBytes ? (C.lookup > 0 ? L(` + ${LOOKUP_SHORT} ${fgib(C.totalLookupStored)} GiB(${S.dp} 份)`, ` + ${LOOKUP_SHORT} ${fgib(C.totalLookupStored)} GiB (${S.dp} cop${S.dp === 1 ? "y" : "ies"})`) : L(`;${LOOKUP_SHORT}在 host 内存,不计`, `; ${LOOKUP_SHORT} in host memory, not counted`)) : ""}</div>
+      <div class="td">${M.neReplicated ? L(`${NE_LABEL} ${fgib(C.totalAttnStored)} GiB(其中每卡一份的 ${fgib(C.neRep / S.pp)} GiB 存了 ${C.W / S.pp} 份)`, `${NE_LABEL} ${fgib(C.totalAttnStored)} GiB (the per-GPU part of ${fgib(C.neRep / S.pp)} GiB is stored ${C.W / S.pp} times)`) : L(`${NE_LABEL} ${fgib(C.totalAttnStored)} GiB(${S.dp} 份)`, `${NE_LABEL} ${fgib(C.totalAttnStored)} GiB (${S.dp} cop${S.dp === 1 ? "y" : "ies"})`)}${M.dense ? "" : ` + expert ${fgib(C.totalExpertStored)} GiB`}${M.tpShardedBytes ? (C.lookup > 0 ? L(` + ${LOOKUP_SHORT} ${fgib(C.totalLookupStored)} GiB(${S.dp} 份)`, ` + ${LOOKUP_SHORT} ${fgib(C.totalLookupStored)} GiB (${S.dp} cop${S.dp === 1 ? "y" : "ies"})`) : L(`;${LOOKUP_SHORT}在 host 内存,不计`, `; ${LOOKUP_SHORT} in host memory, not counted`)) : ""}</div>
     </div>
     <div class="tile">
       <div class="tl">${L("每 step 跨域集合操作", "Cross-domain collectives per step")}</div>
@@ -1243,9 +1338,9 @@ function render() {
       Vendor "GB" figures mean different things on different GPUs (A100/H100/H200/RTX PRO are labelled in GiB, A10G/L4/L40S and B300 in decimal), so a nameplate number cannot be read as either unit directly. This page once read the H200's 141 GiB as 141×10⁹ bytes, which understated capacity by 7.4% (10.4 GB per GPU, 333 GB over 32 GPUs) and max concurrency by about 18%. Fixed — <b>do not change it back to <code>141e9</code></b>.`)}</li>
     <li>${L(`<b>gpu_memory_utilization</b>:引擎能动用的预算 = <code>${fgib(HW.gpuMem)} GiB × util</code>,权重 + overhead + KV + state 都必须挤在这个预算里,剩下的物理显存引擎不会碰。vLLM 默认 0.90,这里也默认 0.90。util=1.00 是理论上界,不是可规划值。`,
       `<b>gpu_memory_utilization</b>: the budget the engine may use = <code>${fgib(HW.gpuMem)} GiB × util</code>; weights + overhead + KV + state must all fit in it, and the engine never touches the rest of physical GPU memory. vLLM defaults to 0.90 and so does this page. util=1.00 is a theoretical upper bound, not a planning value.`)}</li>
-    ${M.dense ? "" : `<li>${L(`<b>routed expert 逻辑参数量</b>由 config 推出:<code>${MD.expertLayerDesc || `${M.expertWeightLayers} 层`} × ${fint(M.nExperts)} experts × 3 × ${M.moeLatent} × ${M.moeInter} = ${fint(M.expertParams)}</code>(${(M.expertParams / 1e12).toFixed(4)}T),占总参数 ${(100 * M.expertParams / M.totalParams).toFixed(1)}%。存储字节数实测 <code>${fint(M.expertBytesNative)} B</code>,合每参数 <code>${M.expertBytesPerParam}</code> B。<br>
+    ${M.dense ? "" : `<li>${L(`<b>routed expert 逻辑参数量</b>由 config 推出:<code>${MD.expertLayerDesc || `${M.expertWeightLayers} 层`} × ${fint(M.nExperts)} experts × ${M.expertMatrices} × ${M.moeLatent} × ${M.moeInter} = ${fint(M.expertParams)}</code>(${(M.expertParams / 1e12).toFixed(4)}T),占总参数 ${(100 * M.expertParams / M.totalParams).toFixed(1)}%。存储字节数实测 <code>${fint(M.expertBytesNative)} B</code>,合每参数 <code>${M.expertBytesPerParam}</code> B。<br>
       参数量口径<b>不含</b>量化用的 block scale 张量(<code>*_scale_inv</code>),字节数<b>含</b> —— 这样「每参数字节数」才是存储格式的指纹,能与理论值对账。`,
-      `<b>Routed expert logical parameter count</b> from config: <code>${MD.expertLayerDesc || `${M.expertWeightLayers} layers`} × ${fint(M.nExperts)} experts × 3 × ${M.moeLatent} × ${M.moeInter} = ${fint(M.expertParams)}</code> (${(M.expertParams / 1e12).toFixed(4)}T), ${(100 * M.expertParams / M.totalParams).toFixed(1)}% of all parameters. Stored bytes measured: <code>${fint(M.expertBytesNative)} B</code>, i.e. <code>${M.expertBytesPerParam}</code> B per parameter.<br>
+      `<b>Routed expert logical parameter count</b> from config: <code>${MD.expertLayerDesc || `${M.expertWeightLayers} layers`} × ${fint(M.nExperts)} experts × ${M.expertMatrices} × ${M.moeLatent} × ${M.moeInter} = ${fint(M.expertParams)}</code> (${(M.expertParams / 1e12).toFixed(4)}T), ${(100 * M.expertParams / M.totalParams).toFixed(1)}% of all parameters. Stored bytes measured: <code>${fint(M.expertBytesNative)} B</code>, i.e. <code>${M.expertBytesPerParam}</code> B per parameter.<br>
       The parameter count <b>excludes</b> the block-scale tensors used for quantization (<code>*_scale_inv</code>) and the bytes <b>include</b> them — so "bytes per parameter" fingerprints the storage format and can be checked against theory.`)}</li>`}
     ${M.tpShardedBytes ? `<li>${L(`<b>${LOOKUP_SHORT}是独立的第三桶权重</b>,实测 <code>${fint(M.tpShardedBytes)} B</code> = ${fgib(M.tpShardedBytes)} GiB(${fint(M.tpShardedParams)} 参数,占总参数 ${(100 * M.tpShardedParams / M.totalParams).toFixed(1)}%)${C.lookupBytesTotal !== M.tpShardedBytes ? `;当前 expert 那一档的 checkpoint 里它是 <code>${fint(C.lookupBytesTotal)} B</code> = ${fgib(C.lookupBytesTotal)} GiB` : ""}。
       常驻 HBM 时它<b>既不按 EP 切也不按 PP 切</b>:按行切在 TP 组上、查完合并各卡的结果,所以 shard 组就是 <b>TP 组</b> —— 摊不到 DP 上去(合并那一步会把 DP replica 耦合起来,DP 就白做了)。常驻时单卡 = <code>${fint(C.lookupBytesTotal)} ÷ TP ${S.tp}</code> = ${fgib(C.lookupHbm)} GiB。<br>
@@ -1280,6 +1375,14 @@ function render() {
       Peak per GPU = <code>ceil(concurrency ÷ DP) × ${(M.stateBytesPerReq / 1e6).toFixed(0)} MB ÷ TP ÷ PP</code>.<br>
       <b>The dtype is assumed FP32</b> (linear-attention state is usually kept in fp32 for numerical stability); half if the engine uses BF16 — but it grows with concurrency only, not with length, and its effect on max concurrency at ${fctx(C.ctx)} is ${stateHalfPct(C)}${C.statePerReq / 2 < C.perReq * 0.02 ? ", far less sensitive than the KV dtype above" : "; the shorter the context, the more it matters"}.<br>
       At high concurrency and short context it <b>overtakes</b> the KV cache — the two are equal at a context length of <code>${Math.round(M.stateBytesPerReq / C.kvBytesPerToken)} ÷ TP${M.gqa ? " × min(TP, n_kv_heads)" : ""}</code> tokens (now TP=${S.tp} → about ${fint(Math.round(M.stateBytesPerReq / S.tp / C.kvBytesPerTokenGpu))} tokens). Drag to 4096 requests × 1K to see it most clearly.`)}</li>` : ""}
+    ${M.headWindowBytesPerReq ? `<li>${L(`<b>滑窗层的 KV</b> = ${WIN_HEAD_GROUP.count} 层 × ${WIN_HEAD_GROUP.window} token × 2 (K+V) × ${WIN_HEAD_GROUP.kvHeads} kv head × ${WIN_HEAD_GROUP.headDim} × ${WIN_HEAD_GROUP.windowBytesPerElem} B = <b>${(M.headWindowBytesPerReq / 1048576).toFixed(0)} MiB / 并发请求 / 份</b>,<b>与上下文长度无关</b>:这些层只看最近 ${WIN_HEAD_GROUP.window} 个 token,更早的 KV 可以丢掉。<br>
+      它存的是普通 GQA 的 per-head K/V,所以<b>和全局层的 KV 一样按 kv head 切</b>(与 DSv4.1 那种所有 head 共享 latent、TP 切不掉的滑窗环相反)。峰值单卡占用 = <code>ceil(并发 ÷ DP) × ${(M.headWindowBytesPerReq / 1048576).toFixed(0)} MiB ÷ min(TP, n_kv_heads) ÷ PP</code>(当前单卡 ${(headWindowOnGpu(S.tp) / 1048576).toFixed(1)} MiB/请求)。<br>
+      与全局层 KV 相等的临界上下文 = <code>${fint(M.headWindowBytesPerReq)} ÷ ${fint(C.kvBytesPerToken)}</code> ≈ <b>${fint(Math.round(M.headWindowBytesPerReq / C.kvBytesPerToken))} tokens</b> —— 短于这个长度,滑窗层比 ${KVLAYERS.reduce((s, g) => s + g.count, 0)} 个全局层占得还多。见 <code>docs/adr/0016</code>。`,
+      `<b>Sliding-window layer KV</b> = ${WIN_HEAD_GROUP.count} layers × ${WIN_HEAD_GROUP.window} tokens × 2 (K+V) × ${WIN_HEAD_GROUP.kvHeads} kv heads × ${WIN_HEAD_GROUP.headDim} × ${WIN_HEAD_GROUP.windowBytesPerElem} B = <b>${(M.headWindowBytesPerReq / 1048576).toFixed(0)} MiB per concurrent request per copy</b>, <b>independent of context length</b>: these layers only look at the most recent ${WIN_HEAD_GROUP.window} tokens, so older KV can be dropped.<br>
+      It stores ordinary per-head GQA K/V, so it is <b>split by kv head just like the global layers' KV</b> (the opposite of the DSv4.1 sliding-window ring, which holds a latent shared by all heads and cannot be split by TP). Peak per GPU = <code>ceil(concurrency ÷ DP) × ${(M.headWindowBytesPerReq / 1048576).toFixed(0)} MiB ÷ min(TP, n_kv_heads) ÷ PP</code> (now ${(headWindowOnGpu(S.tp) / 1048576).toFixed(1)} MiB per request per GPU).<br>
+      It equals the global layers' KV at <code>${fint(M.headWindowBytesPerReq)} ÷ ${fint(C.kvBytesPerToken)}</code> ≈ <b>${fint(Math.round(M.headWindowBytesPerReq / C.kvBytesPerToken))} tokens</b> — below that length the sliding-window layers take more than the ${KVLAYERS.reduce((s, g) => s + g.count, 0)} global layers. See <code>docs/adr/0016</code>.`)}</li>` : ""}
+    ${M.neReplicated ? `<li>${L(`<b>${NE_LABEL}不是全部按 TP 切。</b>${fgib(C.neRep)} GiB(${MD.nonExpertReplicatedDesc})在每张卡上存一份完整副本,只有余下的 ${fgib(C.nonExpertBytes - C.neRep)} GiB 按 TP 切:单卡 = <code>${S.pp > 1 ? "(" : ""}${fgib(C.neRep)} + ${fgib(C.nonExpertBytes - C.neRep)} ÷ TP ${S.tp}${S.pp > 1 ? `) ÷ PP ${S.pp}` : ""}</code> = <b>${fgib(C.attn)} GiB</b>。所以 TP 加大省下的${NE_LABEL}比按整桶 ÷TP 算的少得多。见 <code>docs/adr/0016</code>。`,
+      `<b>The ${NE_LABEL} are not all split by TP.</b> ${fgib(C.neRep)} GiB (${MD.nonExpertReplicatedDescEn}) sit on every GPU as a full copy; only the remaining ${fgib(C.nonExpertBytes - C.neRep)} GiB are split by TP: per GPU = <code>${S.pp > 1 ? "(" : ""}${fgib(C.neRep)} + ${fgib(C.nonExpertBytes - C.neRep)} ÷ TP ${S.tp}${S.pp > 1 ? `) ÷ PP ${S.pp}` : ""}</code> = <b>${fgib(C.attn)} GiB</b>. So a larger TP saves far less of the ${NE_LABEL} than dividing the whole bucket by TP would suggest. See <code>docs/adr/0016</code>.`)}</li>` : ""}
     ${M.windowBytesPerReq ? `<li>${L(`<b>滑窗环形 buffer</b> = ${winLayers} 层 × ${winG.windowSlots} 槽 × ${winG.windowElems} 维 × ${winG.windowBytesPerElem} B = <b>${(M.windowBytesPerReq / 1048576).toFixed(3)} MiB / 并发请求</b>,<b>与上下文长度无关</b>(它是个定长环,不是随长度增长的 cache)。<br>
       <b>它与 recurrent state 的关键差别:TP 切不掉。</b>环里存的是所有 head 共享的 ${winG.windowElems} 维 latent,所以每张卡一份完整副本 —— 行为与 KV cache 相同,与 per-head 的 recurrent state 相反。峰值单卡占用 = <code>ceil(并发 ÷ DP) × ${(M.windowBytesPerReq / 1048576).toFixed(3)} MiB ÷ PP</code>(<b>没有 ÷TP</b>)。<br>
       与 KV 相等的临界上下文 = <code>${fint(M.windowBytesPerReq)} ÷ ${fint(C.kvBytesPerToken)}</code> ≈ <b>${fint(Math.round(M.windowBytesPerReq / C.kvBytesPerToken))} tokens</b> —— 短于这个长度,这个定长 buffer 就比真正的 KV 还大。拖到 1K 上下文看得最清楚。<br>
@@ -1321,11 +1424,15 @@ function computeDtype(fmtId, sp = HW.spec) {
   // 算力那一行按权重格式选:机型有原生就用原生;MXFP4/NVFP4 无原生 → dequant 到 FP8,没有 FP8 就 BF16。
   // 与 banner 里「无原生 FP4 的两条出路」的 (a) 路一致。假设激活与权重同精度。
   const R = sp.denseTflops;
-  const want = (fmtId === "mxfp4" || fmtId === "nvfp4") ? "fp4" : fmtId === "fp8" ? "fp8" : "bf16";
+  const want = (fmtId === "mxfp4" || fmtId === "nvfp4") ? "fp4" : (fmtId === "fp8" || fmtId === "mxfp8") ? "fp8" : "bf16";   // MXFP8(Ergo 官方 checkpoint)按 FP8 行
   const has = d => d === "bf16" ? R.bf16 > 0
             : d === "fp8"  ? sp.nativeDtypes.includes("fp8") && R.fp8 > 0
             : (sp.nativeDtypes.includes("mxfp4") || sp.nativeDtypes.includes("nvfp4")) && R.fp4 > 0;
-  return has(want) ? want : has("fp8") ? "fp8" : "bf16";
+  if (has(want)) return want;
+  // 无原生时引擎实际按什么算:模型可在 nonNativeSupport 里声明(Ergo 在 H200 上走 Marlin = BF16),缺省按 ADR-0010 的 dequant 到 FP8
+  const sup = (MD.nonNativeSupport || {})[fmtId];
+  if (sup && sup.computeDtype) return sup.computeDtype;
+  return has("fp8") ? "fp8" : "bf16";
 }
 function roofTerms(C, conc, ctx, smooth = false, sp = HW.spec) {
   const R = sp.denseTflops, hbm = sp.hbmGBs * 1e9, domain = sp.nvlinkDomainGpus;
@@ -1345,13 +1452,14 @@ function roofTerms(C, conc, ctx, smooth = false, sp = HW.spec) {
     // GQA / QSA 的主 KV 每卡只读自己持有的 head(÷ kvShards),QSA 的 indexer key 每卡全读;latent 系 ÷1 —— 与显存侧同一个规则
     kvPerReq += g.count * decodeReadOnGpu(g, ctx, C.kvDt.bytes, S.tp);
     const per = g.count * f.perReqBytes(g);
-    if (f.stateShardableByTp) stateRW += 2 * per; else winRead += per;   // recurrent state 读+写,滑窗环只读
+    // recurrent state 读+写,滑窗环只读;GQA 滑窗(ADR-0016)每卡只读自己那几个 kv head,÷ 规则与显存侧相同
+    if (f.stateShardableByTp) stateRW += 2 * per; else if (f.windowShards) winRead += per / f.windowShards(g, S.tp); else winRead += per;
   }
   const kvRead   = rankTok * (kvPerReq / S.pp + stateRW / S.tp / S.pp + winRead / S.pp);
   const memBytes = neRead + expRead + kvRead, tMem = memBytes / hbm;
 
   // (2) 算力:2 × 参数 × token。expert 按 stage 均摊;非 expert 拆成 BF16 部分与固定(FP8/F32)部分,各按自己的 dtype 行。
-  const perExpertParams = 3 * M.moeLatent * M.moeInter;
+  const perExpertParams = M.expertMatrices * M.moeLatent * M.moeInter;
   const expFlops   = 2 * perExpertParams * (M.moeLayers / S.pp) * stageTok * M.topk / C.stage;
   const bf16P = MD.weights.nonExpertBf16Params, fixP = M.nonExpertParams - bf16P;
   const neBf16Flops = 2 * bf16P / S.tp / S.pp * rankTok, neFixFlops = 2 * fixP / S.tp / S.pp * rankTok;
@@ -1778,8 +1886,11 @@ function renderRoof(C) {
   // (1) HBM
   grp(L(`HBM 读取 <span class="pv pv-p">spec</span> ${fint(sp.hbmGBs)} GB/s`, `HBM reads <span class="pv pv-p">spec</span> ${fint(sp.hbmGBs)} GB/s`), fb(R.memBytes), R.tMem, "mem");
   row(L(`${NE_LABEL},每步全读`, `${NE_LABEL}, read in full every step`),
-    L(`这张卡持有 ${(C.nonExpertBytes / GIB).toFixed(1)} GiB ÷ TP ${S.tp}${ppTxt};${M.layers} 层过一遍,每层的矩阵都要从显存读一次`,
-      `this GPU holds ${(C.nonExpertBytes / GIB).toFixed(1)} GiB ÷ TP ${S.tp}${ppTxt}; one pass over ${M.layers} layers reads every layer's matrices from memory once`),
+    M.neReplicated
+      ? L(`这张卡持有每卡一份的 ${(C.neRep / GIB).toFixed(1)} GiB + 其余 ${((C.nonExpertBytes - C.neRep) / GIB).toFixed(1)} GiB ÷ TP ${S.tp}${ppTxt};${M.layers} 层过一遍,每层的矩阵都要从显存读一次`,
+          `this GPU holds the per-GPU full copy of ${(C.neRep / GIB).toFixed(1)} GiB + the other ${((C.nonExpertBytes - C.neRep) / GIB).toFixed(1)} GiB ÷ TP ${S.tp}${ppTxt}; one pass over ${M.layers} layers reads every layer's matrices from memory once`)
+      : L(`这张卡持有 ${(C.nonExpertBytes / GIB).toFixed(1)} GiB ÷ TP ${S.tp}${ppTxt};${M.layers} 层过一遍,每层的矩阵都要从显存读一次`,
+          `this GPU holds ${(C.nonExpertBytes / GIB).toFixed(1)} GiB ÷ TP ${S.tp}${ppTxt}; one pass over ${M.layers} layers reads every layer's matrices from memory once`),
     fb(R.neRead), fms(R.neRead / hbm));
   if (!M.dense) {
     const perExpB = C.expertBytesTotal / (M.expertWeightLayers * M.nExperts);
@@ -1803,6 +1914,11 @@ function renderRoof(C) {
     }
     const per = g.count * f.perReqBytes(g);
     if (per > 0 && f.stateShardableByTp) { stateBytes += per; stateDesc.push(L(`${g.count} 层 × ${g.heads} head × ${g.headDim}² × ${g.stateDtypeBytes} B`, `${g.count} layers × ${g.heads} heads × ${g.headDim}² × ${g.stateDtypeBytes} B`)); }
+    else if (per > 0 && f.windowShards) { const v = R.rankTok * per / f.windowShards(g, S.tp) / S.pp;
+      row(L("滑窗层 KV,整读", "sliding-window layer KV, read in full"),
+        L(`${g.count} 层 × ${g.window} token × 2 (K+V) × ${g.kvHeads} kv head × ${g.headDim} × ${g.windowBytesPerElem} B = ${fb(per)}/路,与上下文无关;按 kv head 切 ÷ ${f.windowShards(g, S.tp)}${ppTxt},× ${fint(R.rankTok)} 路`,
+          `${g.count} layers × ${g.window} tokens × 2 (K+V) × ${g.kvHeads} kv heads × ${g.headDim} × ${g.windowBytesPerElem} B = ${fb(per)}/request, independent of context; split by kv head ÷ ${f.windowShards(g, S.tp)}${ppTxt}, × ${fint(R.rankTok)} requests`),
+        fb(v), fms(v / hbm)); }
     else if (per > 0) { winBytes += per;
       const k = L(`${g.windowSlots} 槽 × ${g.windowElems} × ${g.windowBytesPerElem} B`, `${g.windowSlots} slots × ${g.windowElems} × ${g.windowBytesPerElem} B`), hit = winDesc.find(d => d.k === k);
       if (hit) hit.n += g.count; else winDesc.push({ k, n: g.count }); }
@@ -1829,7 +1945,7 @@ function renderRoof(C) {
   if (!M.dense) row(L("命中专家的矩阵乘", "Matmuls of the experts hit"),
     L(`2 × ${ftok(R.perExpertParams)} 参数/专家 × top-${M.topk} × ${M.moeLayers / S.pp} 层 × ${fint(R.stageTok)} token ÷ ${C.stage} 卡(stage 内均摊)÷ ${dt(R.expD)} ${T[R.expD]} T`,
       `2 × ${ftok(R.perExpertParams)} params/expert × top-${M.topk} × ${M.moeLayers / S.pp} layers × ${fint(R.stageTok)} tokens ÷ ${C.stage} GPUs (spread over the stage) ÷ ${dt(R.expD)} ${T[R.expD]} T`)
-    + (R.expD !== (C.expFmt.id === "mxfp4" || C.expFmt.id === "nvfp4" ? "fp4" : C.expFmt.id) ? L(`(${sp.gpu} 无原生 ${C.expFmt.id.toUpperCase()},按 dequant 到 ${dt(R.expD)} 算)`, ` (${sp.gpu} has no native ${C.expFmt.id.toUpperCase()}, counted as dequantized to ${dt(R.expD)})`) : ""),
+    + (R.expD !== (C.expFmt.id === "mxfp4" || C.expFmt.id === "nvfp4" ? "fp4" : C.expFmt.id === "mxfp8" ? "fp8" : C.expFmt.id) ? L(`(${sp.gpu} 无原生 ${C.expFmt.id.toUpperCase()},按 dequant 到 ${dt(R.expD)} 算)`, ` (${sp.gpu} has no native ${C.expFmt.id.toUpperCase()}, counted as dequantized to ${dt(R.expD)})`) : ""),
     `${fsig(R.expFlops / 1e9)} GFLOP`, fms(R.expFlops / (T[R.expD] * 1e12)));
 
   // (3) 通信
@@ -1858,7 +1974,7 @@ function renderRoof(C) {
     </table></details>`;
 
   // 口径与假设 → 并入页底的「计算口径与假设」折叠区,不占面板
-  const nonMatmulPct = MD.weights.nonMatmulParams ? (100 * MD.weights.nonMatmulParams / (M.nonExpertParams + (M.dense ? 0 : M.topk * 3 * M.moeLatent * M.moeInter * M.moeLayers))).toFixed(1) : "";
+  const nonMatmulPct = MD.weights.nonMatmulParams ? (100 * MD.weights.nonMatmulParams / (M.nonExpertParams + (M.dense ? 0 : M.topk * M.expertMatrices * M.moeLatent * M.moeInter * M.moeLayers))).toFixed(1) : "";
   return L(`
     <li><b>roofline(decode 每步耗时下界,ADR-0010)</b>:<code>step ≥ max(HBM 读取 ÷ 带宽, FLOPs ÷ dense 算力, 通信字节 ÷ 链路)</code>,三条线取 spec 峰值、假设完美重叠;ITL = PP × step,吞吐 = ⌈并发 ÷ PP⌉ ÷ step。
       <ul>
@@ -1919,6 +2035,15 @@ bind("lookupPlace", "lookupPlace", String);
     S[key] = Number(e.target.value); syncLoadLabels(); render(); markPreset();
   });
 });
+// 「机型不支持当前 expert 格式」的拦截条与输入处提示里的按钮:切回本机原生支持的格式,或换到原生支持当前格式的机型
+["fmtGate", "expFmtHint"].forEach(id => document.getElementById(id).addEventListener("click", e => {
+  const f = e.target.closest?.("[data-set-expfmt]"), i = e.target.closest?.("[data-set-inst]");
+  if (f) { S.expFmt = f.dataset.setExpfmt; syncOptions("expFmt"); }
+  else if (i) { S.instId = i.dataset.setInst; syncOptions("instId"); }
+  else return;
+  render();
+  markPreset();
+}));
 roofActionsEl.addEventListener("click", e => {
   const goal = e.target.closest?.("[data-roof-goal]");
   if (goal) {
