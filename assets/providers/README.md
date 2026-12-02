@@ -10,6 +10,7 @@ included in this directory. Brand marks remain the property of their owners.
 | `zai.svg` | `icons/zai.svg` |
 | `deepseek.svg` | `icons/deepseek-color.svg` |
 | `qwen.svg` | `icons/qwen-color.svg` |
+| `amazon.svg` | `icons/aws-color.svg` (Lobe Icons has no plain Amazon mark; the AWS mark stands in for Amazon FMR) |
 | `huggingface.svg` | `icons/huggingface-color.svg` (icon for the Hugging Face link on model pages) |
 | `vllm.svg` | `icons/vllm-color.svg` (icon for the vLLM recipe link on model pages) |
 

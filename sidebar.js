@@ -6,6 +6,7 @@
     { id: "zai", namespace: "zai-org", name: "Z.ai" },
     { id: "deepseek", namespace: "deepseek-ai", name: "DeepSeek" },
     { id: "qwen", namespace: "Qwen", name: "Qwen" },
+    { id: "amazon", namespace: "Amazon-FMR", name: "Amazon" },
   ];
   const currentModel = new URLSearchParams(location.search).get("model")
     || (document.body.className === "analysis" ? "kimi-k3" : null);

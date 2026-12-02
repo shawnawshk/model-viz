@@ -320,6 +320,71 @@ const CASES = [
     // 探针停在 1 路:此时延迟目标下 TP8/DP3(权重 ÷8)是真改善,候选必然存在,断言才不是空的;
     // 48 路时 TP4/DP6 自己就是延迟与容量两个目标的最优,没有候选是对的,不是 bug
     roof: { conc: 1, stepMs: "3.36", regime: "mem", ridge: "never", kvCross: 843214 } },
+
+  // ---- Amazon Ergo(ADR-0016:GQA 滑窗层按 kv head 切、shared expert 等每卡一份、expert 只有 2 个矩阵)----
+  // 期望值全部来自独立手算脚本(不读引擎):expert 574,988,746,752 B;非 expert 51,004,963,840 B,其中每卡一份的
+  // 26,575,110,144 B(shared 8,455,716,864 + dense 536,870,912 BF16 参数 + F32 embedding 8,589,934,592 B);
+  // 全局层 KV 16 × 2 × 8 × 128 = 32,768 元素/token;滑窗层 48 × 512 × 2 × 8 × 128 × 2 B = 96 MiB/请求;两者都 ÷ min(TP, 8)。
+  // 8 个 kv head → TP 开到 8 都不复制 KV,DP 却会把 24.75 GiB 的每卡一份再乘一遍 —— 每个候选机型上 TP8 都最高。
+  { model: "ergo", label: "默认 1×p6-b300 TP8/DP1/EP8(vLLM recipe 默认)",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, neFmt: "native", expFmt: "mxfp4" },
+    expect: { bf16: [65536, 133], fp8: [32768, 264] },
+    // 七个预设 @128K/0.90:b300 TP8 / TP4×DP2 / TP1×DP8、b200 TP8、两台 b200、p5en TP8 / TP4×DP2
+    expectPresets: [133, 130, 112, 53, 174, 20, 16],
+    // 8 路 × 128K:非 expert 27.59 GiB + 命中的 expert + 8 × (1 GiB 全局 KV + 12 MiB 滑窗)→ 7.07 ms
+    roof: { conc: 8, stepMs: "7.07", regime: "mem", ridge: "never", kvCross: 696555 } },
+  { model: "ergo", label: "1×p6-b300 TP8/DP1/EP8 · 64 路",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, neFmt: "native", expFmt: "mxfp4" },
+    expect: { bf16: [65536, 133], fp8: [32768, 264] },
+    roof: { conc: 64, stepMs: "21.0", regime: "mem", ridge: "never", kvCross: 174094 } },
+  // TP1:非 expert 每卡 47.50 GiB(每卡一份的 24.75 + 余下 22.75 不切),存 8 份
+  { model: "ergo", label: "1×p6-b300 TP1/DP8/EP8(非 expert 存 8 份)",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 1, dp: 8, pp: 1, ep: 8, neFmt: "native", expFmt: "mxfp4" },
+    expect: { bf16: [65536, 112], fp8: [32768, 224] } },
+  // H200 没有 FP4 张量核:显存照算(vLLM 走 Marlin,4 bit 存),banner 要引导到本机原生支持的 BF16;
+  // roofline 算力行按 Marlin 的 BF16 算(989.5 TFLOPS),但 8 路时仍是 HBM 受限:4.8 TB/s 下 11.3 ms
+  { model: "ergo", label: "1×p5en TP8/DP1/EP8(H200 无原生 MXFP4)",
+    state: { instId: "p5en.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, neFmt: "native", expFmt: "mxfp4" },
+    expect: { bf16: [65536, 20], fp8: [32768, 39] },
+    roof: { conc: 8, stepMs: "11.3", regime: "mem", ridge: "never", kvCross: 696555 } },
+  // H200 上选 MXFP8:两个引擎都不支持 → 红字「起不来」(数字照算:129.94 + 27.59 + 12 > 126.9 → 0 路)
+  { model: "ergo", label: "1×p5en MXFP8 → 起不来",
+    state: { instId: "p5en.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, neFmt: "native", expFmt: "mxfp8" },
+    expect: { bf16: [65536, 0], fp8: [32768, 0] } },
+  // 官方 BF16 checkpoint(expert 2,016 GiB):H200 原生支持,但要 4 台 EP32 才装得下
+  { model: "ergo", label: "4×p5en TP8/DP4/EP32 · 官方 BF16 expert",
+    state: { instId: "p5en.48xlarge", n: 4, tp: 8, dp: 4, pp: 1, ep: 32, neFmt: "native", expFmt: "bf16" },
+    expect: { bf16: [65536, 96], fp8: [32768, 188] } },
+  { model: "ergo", label: "2×p6-b300 TP8/DP2/EP16 · 官方 BF16 expert",
+    state: { instId: "p6-b300.48xlarge", n: 2, tp: 8, dp: 2, pp: 1, ep: 16, neFmt: "native", expFmt: "bf16" },
+    expect: { bf16: [65536, 150], fp8: [32768, 296] } },
+  { model: "ergo", label: "1×p5en TP4/DP2/EP8(vLLM recipe 的 H200 配置)",
+    state: { instId: "p5en.48xlarge", n: 1, tp: 4, dp: 2, pp: 1, ep: 8, neFmt: "native", expFmt: "mxfp4" },
+    expect: { bf16: [65536, 16], fp8: [32768, 34] } },
+  // 1K:滑窗层 96 MiB/请求 ÷8 = 12 MiB,比 1K 的全局 KV(8 MiB ÷8 = 1 MiB)大 12 倍 —— 唯一能抓住漏乘滑窗项的用例
+  { model: "ergo", label: "1K 上下文 · b300 TP8:滑窗层是主导项", ctxIdx: 0,
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, neFmt: "native", expFmt: "mxfp4" },
+    expect: { bf16: [65536, 6922], fp8: [32768, 8652] },
+    expectPresets: [6922, 6776, 5896, 2796, 9020, 1042, 896] },
+  // 官方 MXFP8 checkpoint:expert 1,116,154,626,048 B ÷8 = 129.94 GiB/卡;每卡合计 157.53 GiB(recipe 实测 157.8)
+  { model: "ergo", label: "官方 MXFP8 checkpoint · b300 TP8",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, neFmt: "native", expFmt: "mxfp8" },
+    expect: { bf16: [65536, 71], fp8: [32768, 141] } },
+  // 一台 b200 上 MXFP8:157.53 + 12 overhead > 161.15 预算 → 装不下(SGLang 却把 8×B200 列为最小配置,见 notes)
+  { model: "ergo", label: "官方 MXFP8 checkpoint · b200 TP8 → 装不下",
+    state: { instId: "p6-b200.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, neFmt: "native", expFmt: "mxfp8" },
+    expect: { bf16: [65536, 0], fp8: [32768, 0] } },
+  { model: "ergo", label: "2×p6-b200 TP8/DP2/EP16",
+    state: { instId: "p6-b200.48xlarge", n: 2, tp: 8, dp: 2, pp: 1, ep: 16, neFmt: "native", expFmt: "mxfp4" },
+    expect: { bf16: [65536, 174], fp8: [32768, 344] } },
+  // 非 expert 的 BF16 部分也压成 FP8(推算):每卡一份的那部分同步减半,27.59 → 17.83 GiB
+  { model: "ergo", label: "非 expert → FP8 · b300 TP8",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, neFmt: "fp8", expFmt: "mxfp4" },
+    expect: { bf16: [65536, 143], fp8: [32768, 283] } },
+  // PP>1(每个模型必须有一条):数字照算,但页面必须出「起不来」的红字(检查在下面 ergo 专属块)
+  { model: "ergo", label: "PP2 1×p6-b300 TP4/DP1/PP2/EP4(引擎不支持)",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 4, dp: 1, pp: 2, ep: 4, neFmt: "native", expFmt: "mxfp4" },
+    expect: { bf16: [65536, 145], fp8: [32768, 288] } },
 ];
 
 const REQUIRED = ["h1", "sub", "scope-params", "banners", "tiles", "legend", "nodes", "model-nav",
@@ -664,6 +729,42 @@ if (${JSON.stringify(c.model)} === "kimi-k3") {
       fail.push("Qwen-Next 常驻 HBM 时应显示 recipe 里那条「常驻会 OOM」的反证");
   }
 
+  if (c.model === "ergo") {
+    const bannersHtml = String(els.get("banners")?.innerHTML ?? ""), assump = String(els.get("assumplist")?.innerHTML ?? "");
+    const roof = String(els.get("rooftbl")?.innerHTML ?? ""), scope = String(els.get("scope-params")?.innerHTML ?? "");
+    if (!assump.includes("滑窗层的 KV")) fail.push("Ergo 的假设区应有「滑窗层的 KV」那条(ADR-0016)");
+    if (assump.includes("TP 切不掉。</b>环里存的是")) fail.push("Ergo 的滑窗层按 kv head 切,不应出现 DSv4.1 那条「TP 切不掉」");
+    if (!assump.includes("不是全部按 TP 切")) fail.push("Ergo 的假设区应交代非 expert 有每卡一份的子集");
+    if (!assump.includes("× 256 experts × 2 × 8192 × 4096")) fail.push("Ergo 的 expert 参数量算式应是 × 2(non-gated),不是 × 3");
+    if (!scope.includes("滑窗层的 KV 按")) fail.push("Ergo 的边界声明应把滑窗层 KV 的口径列为假设");
+    if (!scope.includes("每卡一份完整副本")) fail.push("Ergo 的边界声明应把「每卡一份」的反推列为假设");
+    if (!roof.includes("滑窗层 KV,整读")) fail.push("Ergo 的 roofline 表应有滑窗层 KV 的读取行");
+    if (roof.includes("TP 切不掉")) fail.push("Ergo 的滑窗层读取应按 kv head 切,不应写「TP 切不掉」");
+    if (c.state.pp > 1 && !bannersHtml.includes("起不来")) fail.push("PP>1 时应有「起不来」的红字(两个引擎都不支持 PP)");
+    // 机型不支持当前 expert 格式时(ADR-0016 §5):结果区顶部的拦截条 + expert 下拉框旁的就地提示,引导到本机原生支持的格式(H200:只有 BF16)
+    const gate = String(els.get("fmtGate")?.innerHTML ?? ""), hint = String(els.get("expFmtHint")?.innerHTML ?? ""), tilesH = String(els.get("tiles")?.innerHTML ?? "");
+    const sel = String(els.get("expFmt")?.innerHTML ?? "");
+    const hopper = c.state.instId.startsWith("p5");
+    const nonNative = hopper && c.state.expFmt !== "bf16";
+    if (nonNative && !gate.includes(`没有 ${c.state.expFmt.toUpperCase()} 张量核`)) fail.push(`H200 上选 ${c.state.expFmt} 应有结果区顶部的拦截条`);
+    if (nonNative && !hint.includes("data-set-expfmt=\"bf16\"")) fail.push("expert 下拉框旁应有就地提示,带切到 BF16 的按钮");
+    if (nonNative && !tilesH.includes("hero-chip")) fail.push("不支持时 hero 大数字旁应有标签");
+    if (hopper && !sel.includes("MXFP4 E2M1(原生) ✗ H200 无原生")) fail.push("H200 上 expert 下拉框应把 MXFP4 标成无原生");
+    if (hopper && sel.includes("BF16(官方 Ergo-bf16 checkpoint) ✗")) fail.push("H200 上 BF16 是原生,不应标 ✗");
+    if (bannersHtml.includes("无原生")) fail.push("「无原生」不应再挤在 banner 列表里(已移到拦截条)");
+    if (nonNative && !gate.includes('data-set-expfmt="bf16"')) fail.push("H200 的「无原生」banner 应给出切到 BF16 的按钮");
+    if (nonNative && gate.includes('data-set-expfmt="mxfp8"')) fail.push("H200 上不应引导去 MXFP8(Hopper 没有 MX 张量核)");
+    if (nonNative && !gate.includes('data-set-inst="p6-b300.48xlarge"')) fail.push("「无原生」banner 应列出原生支持该格式的候选机型");
+    if (hopper && c.state.expFmt === "mxfp8" && !gate.includes("这个配置起不来")) fail.push("H200 上的 MXFP8 应是红色拦截条「起不来」");
+    if (hopper && c.state.expFmt === "mxfp4" && gate.includes("这个配置起不来")) fail.push("H200 上的 MXFP4 vLLM 能跑(Marlin),不应是红字");
+    if (!hopper && (gate || hint)) fail.push("Blackwell 上 MXFP4 / MXFP8 / BF16 都是原生,不应有拦截条或就地提示");
+    if (hopper && c.state.expFmt === "mxfp4" && !roof.includes("无原生 MXFP4,按 dequant 到 BF16 算")) fail.push("H200 的 roofline 应按 Marlin 的 BF16 算");
+    // 合法 TP:64 q head / 8 kv head → 1 / 2 / 4 / 8(建议器不得给出别的)
+    for (const [name, html] of [["延迟目标", insight], ["容量目标", capacityInsight]])
+      for (const m of html.matchAll(/data-tp="(\d+)"/g))
+        if (![1, 2, 4, 8].includes(Number(m[1]))) fail.push(`${name}的同机型建议推荐了不合法的 TP${m[1]}`);
+  }
+
   if (c.model === "qwen3.8-27b") {
     // dense(ADR-0012):页面上不能残留任何 MoE 专属的行、徽章、图例;EP 恒为 1
     const legend = String(els.get("legend")?.innerHTML ?? ""), tiles = String(els.get("tiles")?.innerHTML ?? "");
@@ -806,7 +907,7 @@ function checkStaticMarkup(file) {
 function checkDataTranslations() {
   const fail = [];
   const SCALARS = ["blurb", "indexerAsm", "tpShardedLabel", "tpShardedShort", "tpShardedNote", "stateNote",
-                   "lookupHbmCaveat", "ppUnsupported", "expertLayerDesc", "nonExpertFixedDesc"];
+                   "lookupHbmCaveat", "ppUnsupported", "expertLayerDesc", "nonExpertFixedDesc", "nonExpertReplicatedDesc"];
   // 数字:逗号后紧跟 3 位才算千分位;「X 亿」= X×100 M、「X 万」= X/100 M,对应英文的「…M」
   const nums = t => (t.replace(/<[^>]+>/g, " ")
       .replace(/(\d+(?:\.\d+)?)\s*亿/g, (_, x) => " " + Math.round(parseFloat(x) * 100) + " ")
