@@ -1,12 +1,13 @@
 // Shared provider navigation and sidebar preference. Classic script keeps file:// support.
 (() => {
   "use strict";
+  // 侧边栏按 name 字母序显示;新加 provider 时保持这个顺序。
   const providers = [
-    { id: "moonshot", namespace: "moonshotai", name: "Moonshot AI" },
-    { id: "zai", namespace: "zai-org", name: "Z.ai" },
-    { id: "deepseek", namespace: "deepseek-ai", name: "DeepSeek" },
-    { id: "qwen", namespace: "Qwen", name: "Qwen" },
     { id: "amazon", namespace: "Amazon-FMR", name: "Amazon" },
+    { id: "deepseek", namespace: "deepseek-ai", name: "DeepSeek" },
+    { id: "moonshot", namespace: "moonshotai", name: "Moonshot AI" },
+    { id: "qwen", namespace: "Qwen", name: "Qwen" },
+    { id: "zai", namespace: "zai-org", name: "Z.ai" },
   ];
   const currentModel = new URLSearchParams(location.search).get("model")
     || (document.body.className === "analysis" ? "kimi-k3" : null);
