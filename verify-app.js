@@ -89,6 +89,13 @@ const CASES = [
   { model: "glm-5.3-flash", label: "1×p6-b300 TP1/DP8/EP8",
     state: { instId: "p6-b300.48xlarge", n: 1, tp: 1, dp: 8, pp: 1, ep: 8, neFmt: "native", expFmt: "fp8" },
     expect: { bf16: [11616, 912], fp8: [5984, 1648] } },
+  // p5(H100 80GB)2026-12-03 加入。独立手算(128K / util 0.90 / FP8 expert / 原生非 expert):
+  //   预算 81920 MiB ÷1024 ×0.90 = 72.00 GiB;非 expert 15.457 ÷TP1;expert 290.32 ÷EP8 = 36.290;
+  //   +12 overhead → 余量 8.253 GiB。每路 = KV 131,072 × 11,616 B = 1.4180 + KDA state 0.1328 = 1.5508 GiB
+  //   → floor 5 路/DP rank × DP8 = **40**;FP8 KV:每路 0.7305 + 0.1328 → 9 × 8 = **72**。
+  { model: "glm-5.3-flash", label: "1×p5 TP1/DP8/EP8",
+    state: { instId: "p5.48xlarge", n: 1, tp: 1, dp: 8, pp: 1, ep: 8, neFmt: "native", expFmt: "fp8" },
+    expect: { bf16: [11616, 40], fp8: [5984, 72] } },
   // 截图口径:1 路请求只能落在一个 DP rank,不能均摊成每卡 1/8 路。
   { model: "glm-5.3-flash", label: "1×p6-b300 TP1/DP8/EP8 · 1M/util 0.91",
     ctxIdx: 10, util: 91,

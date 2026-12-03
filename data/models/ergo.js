@@ -135,8 +135,9 @@ REG.models["ergo"] = {
 
   // ---- 候选实例:业务判断,与用户逐个确认(ADR-0005 §2)。2026-12-02 确认:P 系这 4 个。
   // p5(H100 80GB)不放:一台装不下(每卡光权重就约 94.5 GiB),两台 EP16 每卡约 73 GiB,压在 72 GiB 预算线上。
+  // 2026-12-03 去掉 p5e(与 p5en 同为 H200 141 GiB,用户要求以后所有模型页都不放)。
   candidateInstances: [
-    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge", "p5e.48xlarge",
+    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge",
   ],
   defaultInstance: "p6-b300.48xlarge",
   // 起始切分取 vLLM recipe 的默认 preset b300_tp8:一台 8×B300,attention TP8、routed expert EP8。
@@ -192,7 +193,7 @@ REG.models["ergo"] = {
 
     `<b>H200 能跑,但走的是 Marlin dequant。</b>vLLM recipe 有 8×H200 的 TP4 × DP2 / EP8 配置(MXFP4 expert 走 Marlin,即 4 bit 存、反量化到 BF16 算),`
     + `MXFP8 那一档只在 Blackwell 上支持;SGLang cookbook 则说 MXFP4 / MXFP8 的 MoE kernel 都要 SM100+(Blackwell)。`
-    + `所以在 p5en / p5e 上把 expert 切成 MXFP8,页面上的账能算,但两个引擎都起不来。`,
+    + `所以在 p5en 上把 expert 切成 MXFP8,页面上的账能算,但两个引擎都起不来。`,
 
     `<b>MXFP8 在一台 b200 上装不装得下,取决于那个 12 GiB 的猜测。</b>每卡权重 MXFP8 ÷8 = 129.94 + 非 expert 27.59 = 157.53 GiB,`
     + `b200 预算 179.06 × 0.90 = 161.15 —— 再扣 12 GiB overhead 就是负数,本页判「装不下」;而 SGLang cookbook 把 8×B200 列为 MXFP8 的最小配置。`
@@ -232,7 +233,7 @@ REG.models["ergo"] = {
 
     `<b>H200 works, but through Marlin dequantization.</b> The vLLM recipe has a TP4 × DP2 / EP8 configuration for 8×H200 (MXFP4 experts on Marlin, i.e. stored in 4 bits and dequantized to BF16 for compute); `
     + `the MXFP8 option is supported only on Blackwell. The SGLang cookbook says the MXFP4 / MXFP8 MoE kernels both need SM100+ (Blackwell). `
-    + `So if you switch the experts to MXFP8 on p5en / p5e, the page still does the arithmetic, but neither engine will start.`,
+    + `So if you switch the experts to MXFP8 on p5en, the page still does the arithmetic, but neither engine will start.`,
 
     `<b>Whether MXFP8 fits on one b200 depends on the 12 GiB guess.</b> Weights per GPU: MXFP8 ÷8 = 129.94 + non-expert 27.59 = 157.53 GiB; `
     + `the b200 budget is 179.06 × 0.90 = 161.15 — minus the 12 GiB overhead it goes negative, so this page says "does not fit", while the SGLang cookbook lists 8×B200 as the minimum for MXFP8. `

@@ -91,8 +91,9 @@ REG.models["kimi-k3"] = {
   // 排除理由:p5.48xl/p4de 勉强装下但无 FP4 kernel 生态;p4d 四台连权重都装不下;
   //          G 系(g6e/g7/g7e)无 NVLink,域=1,需 2–6 台且 TP 只能为 1。
   // 顺序与 instances.js 一致:P 系优先,越新越前。
+  // 2026-12-03 去掉 p5e(与 p5en 同为 H200 141 GiB,用户要求以后所有模型页都不放)。
   candidateInstances: [
-    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge", "p5e.48xlarge",
+    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge",
   ],
   defaultInstance: "p5en.48xlarge",
   // 打开页面的起始切分。1453.7 GiB 权重装不进**一台 p5en**(8×141 = 1015 GiB 预算),所以默认 4 台起。

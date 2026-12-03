@@ -103,8 +103,9 @@ REG.models["glm-5.3"] = {
   ],
 
   // ---- 候选实例:业务判断,与用户逐个确认(ADR-0005 §2)。2026-10-30 确认:P 系这 4 个,与 K3 / GLM-Flash / DSv4.1 对齐。
+  // 2026-12-03 去掉 p5e(与 p5en 同为 H200 141 GiB,用户要求以后所有模型页都不放)。
   candidateInstances: [
-    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge", "p5e.48xlarge",
+    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge",
   ],
   defaultInstance: "p5en.48xlarge",
   // vLLM recipe 的标准配置是 8×H200 TP8(+ FP8 KV + MTP),但它在本页默认口径(128K / util 0.90 / BF16 KV)下只有 2 路,

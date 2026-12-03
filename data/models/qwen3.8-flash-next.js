@@ -139,8 +139,9 @@ REG.models["qwen3.8-flash-next"] = {
   // ---- 候选实例:业务判断,与用户逐个确认(ADR-0005 §2)。2026-10-30 确认:P 系 4 个 + p5(H100 80GB)。
   // 加 p5 的理由:offload 之后 240 GiB 的 BF16 权重一台 p5 就装得下,vLLM recipe 也单独给了 8×H100 的配置;
   // 而且「H100 上 n-gram 表必须 offload」正好是「查表放置」这个输入最有说服力的一个机型。
+  // 2026-12-03 去掉 p5e(与 p5en 同为 H200 141 GiB,用户要求以后所有模型页都不放)。
   candidateInstances: [
-    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge", "p5e.48xlarge", "p5.48xlarge",
+    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge", "p5.48xlarge",
   ],
   defaultInstance: "p5en.48xlarge",
   // 起始切分取 vLLM recipe 给 8×H200 的配置:TEP8 = TP8 + EP8。recipe 说 FP8 checkpoint 上 plain TP8 起不来

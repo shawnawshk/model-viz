@@ -152,8 +152,9 @@ REG.models["deepseek-v4.1-flash"] = {
   // **常驻时 TP 有下限,且下限随单卡显存移动** —— p5en/p5e 上 TP 必须 ≥4,b200 / b300 上 ≥2(b300 的 TP=1 差 4.30 GiB)。
   // vLLM 默认把 engram 放 host(ADR-0013),那时这条下限不存在。H100 80GB 在常驻时整台装不下,offload 时一台 TP8 就有 213 路 @128K,
   // 但不在 2026-09-09 确认的候选里。
+  // 2026-12-03 去掉 p5e(与 p5en 同为 H200 141 GiB,用户要求以后所有模型页都不放)。
   candidateInstances: [
-    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge", "p5e.48xlarge",
+    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge",
   ],
   defaultInstance: "p5en.48xlarge",
   // 起始切分取官方 inference/README.md 明写的 MP=8 —— 这是唯一有一手依据的切分。

@@ -100,12 +100,12 @@ REG.models["glm-5.3-flash"] = {
   ],
 
   // ---- 候选实例:业务判断,与用户逐个确认,不从 instance 目录自动推导(ADR-0005 §2)。
-  // 2026-09-09 确认:与 K3 页对齐,只保留 P 系这 4 个,便于两个模型并排比较。
-  // 305.78 GiB 权重 + 每卡 12 GiB overhead,这 4 个机型都能用「一台」装下 —— 这是本模型与 K3
-  // 最大的差别。p5.48xlarge(H100 80GB)其实也跑得动(一台 72 GiB 预算下 42 路 @128K),
-  // g7e 甚至因为最优解本来就是 TP=1 而不受「无 NVLink」拖累 —— 但这两个不在本次确认的范围内。
+  // 2026-09-09 确认:与 K3 页对齐,只保留 P 系 4 个。2026-12-03 去掉 p5e(与 p5en 同为 H200),加上 p5。
+  // 305.78 GiB 权重 + 每卡 12 GiB overhead,这几个机型都能用「一台」装下 —— 这是本模型与 K3
+  // 最大的差别。p5.48xlarge(H100 80GB)一台 72 GiB 预算下 TP1×DP8 = TP2×DP4 = 40 路 @128K。
+  // g7e 甚至因为最优解本来就是 TP=1 而不受「无 NVLink」拖累 —— 但它不在确认的范围内。
   candidateInstances: [
-    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge", "p5e.48xlarge",
+    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge", "p5.48xlarge",
   ],
   defaultInstance: "p5en.48xlarge",
   // 起始切分故意选「传统」的 TP8/DP1:让 KV 被复制 8 份的代价先摆出来,

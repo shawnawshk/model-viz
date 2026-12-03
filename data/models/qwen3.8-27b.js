@@ -107,8 +107,9 @@ REG.models["qwen3.8-27b"] = {
   //   注意那 6.98 是 GLM / TP8 / p5en 的值,**不能直接搬到 Qwen / TP1 / g6e** —— TP1 没有 NCCL buffer 那 1.74,
   //   但激活不分片又可能更大。所以这不是「换个数就对了」,是「这台机器上没有可信的数」。
   //   等 overhead 提为界面输入(实测细节见 docs/measurements.md M-001)再考虑加回。
+  // 2026-12-03 去掉 p5e(与 p5en 同为 H200 141 GiB,用户要求以后所有模型页都不放)。
   candidateInstances: [
-    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge", "p5e.48xlarge",
+    "p6-b300.48xlarge", "p6-b200.48xlarge", "p5en.48xlarge",
     "p5.48xlarge", "g7e.48xlarge",
   ],
   defaultInstance: "p5en.48xlarge",
