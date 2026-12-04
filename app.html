@@ -13,6 +13,7 @@
 <script src="i18n.js"></script>
 <script src="data/instances.js"></script>
 <script src="data/models/kimi-k3.js"></script>
+<script src="data/models/kimi-k3.1-pro.js"></script>
 <script src="data/models/glm-5.3-flash.js"></script>
 <script src="data/models/glm-5.3.js"></script>
 <script src="data/models/deepseek-v4.1-flash.js"></script>
@@ -91,6 +92,7 @@
         <div class="ctl"><label for="dp">DP</label><select id="dp"></select></div>
         <div class="ctl"><label for="pp">PP</label><select id="pp"></select></div>
         <div class="ctl" id="epCtl"><label for="ep" id="epLabel">EP <span id="epLab"></span></label><select id="ep"></select></div>
+        <div class="ctl" id="dcpCtl"><label for="dcp" id="dcpLabel">DCP</label><select id="dcp"></select></div>
         <div class="eq" id="eq"></div>
       </div>
     </section>
@@ -215,6 +217,8 @@ I18N.bindSwitcher(document.getElementById("lang"));
 // GQA 是 min(TP, n_kv_heads)—— 复制因子 TP ÷ kvShards 因此是并行配置的函数,不是常数。
 // kvShards 只切 perTokenElems 那部分;perTokenFixedBytes 永远不除(ADR-0014:QSA 的 indexer key 只有 1 个 head,每卡一份)。
 // decode 读取同理:decodeReadPerReq 是可按 head 切的部分(调用方 ÷ kvShards),decodeReadFixedPerReq 是每卡都读的部分。
+// dcpShardable(ADR-0017):latent 系(mla / dsa)每 token 的整项(latent + indexer key)在 DCP 组内按 token 切开,÷ DCP;
+// 其余 family 不受 DCP 影响。DCP 只在数据文件声明 dcp: true 的模型上开放(有 vLLM recipe 依据的),其余模型 DCP 恒为 1。
 const FAMILY = {
   // MLA:压缩 latent 被所有 head 共享 → TP 组内每卡各存一份完整副本(即不除以 TP)
   mla:    { perTokenElems: g => g.kvLoraRank + g.qkRopeDim,
@@ -224,6 +228,7 @@ const FAMILY = {
             decodeReadDesc: (g, ctx, kvB) => L(`${g.count} 层 × (${g.kvLoraRank} + ${g.qkRopeDim}) × ${kvB} B = ${fint(g.count * (g.kvLoraRank + g.qkRopeDim) * kvB)} B/token × ${fctx(ctx)} 上下文,full attention 全读`,
                                               `${g.count} layers × (${g.kvLoraRank} + ${g.qkRopeDim}) × ${kvB} B = ${fint(g.count * (g.kvLoraRank + g.qkRopeDim) * kvB)} B/token × ${fctx(ctx)} context, full attention reads it all`),
             kvDesc: g => L(`${g.count} 层 × (kv_lora_rank ${g.kvLoraRank} + qk_rope ${g.qkRopeDim})`, `${g.count} layers × (kv_lora_rank ${g.kvLoraRank} + qk_rope ${g.qkRopeDim})`),
+            dcpShardable: true,     // ADR-0017:DCP 把 latent(DSA 连同 indexer key)按 token 切到 DCP 组各卡上
             stateShardableByTp: false },
   // DSA(DeepSeek Sparse Attention)= 同样的 MLA latent + lightning indexer 自己的一份 key cache。
   // 两点要记住:
@@ -246,6 +251,7 @@ const FAMILY = {
               : L(`${g.count} 层 × 只读 top-${fint(g.indexTopk)} 个 latent × ${(g.kvLoraRank + g.qkRopeDim) * kvB} B(复用上一个 full 层的 top-k,不扫 indexer)`,
                   `${g.count} layers × read only the top-${fint(g.indexTopk)} latents × ${(g.kvLoraRank + g.qkRopeDim) * kvB} B (reuse the previous full layer's top-k, no indexer scan)`),
             kvDesc: g => L(`${g.count} 层 × (kv_lora_rank ${g.kvLoraRank} + qk_rope ${g.qkRopeDim})`, `${g.count} layers × (kv_lora_rank ${g.kvLoraRank} + qk_rope ${g.qkRopeDim})`),
+            dcpShardable: true,     // ADR-0017:DCP 把 latent(DSA 连同 indexer key)按 token 切到 DCP 组各卡上
             stateShardableByTp: false },
   // CSA2(Compressed Sparse Attention 2)。与 MLA / DSA 的三点不同,合起来使
   // 「层数 × 每层元素数 × dtype」这个式子彻底不成立,所以整项走 perTokenFixedBytes:
@@ -442,18 +448,25 @@ for (const g of MD.layers) if (g.family === "qsa" && !(g.indexerElems > 0 && g.i
 // 单卡上每 token 的 KV 字节(ADR-0012 / 0014):可按 head 切的元素部分 ÷ kvShards(latent 系 ÷1,GQA ÷ min(TP, n_kv_heads)),
 // perTokenFixedBytes 不除(DSA / CSA2 本来就 ÷1;QSA 的 indexer key 只有 1 个 head,每卡一份)。
 // M.kvElemsPerToken × dtype + kvFixedBytesPerToken 仍是「一份」的字节数,给 B/token/份 与集群存量用。
-const kvBytesPerTokenOnGpu = (kvB, tp) => MD.layers.reduce((s, g) => {
+// DCP(ADR-0017)把 dcpShardable 层组的整项再 ÷ DCP。缺省取当前状态的 S.dcp(调用时求值)。
+const kvBytesPerTokenOnGpu = (kvB, tp, dcp = S.dcp) => MD.layers.reduce((s, g) => {
   const f = FAMILY[g.family];
   return s + g.count * (f.perTokenElems(g) * kvB / (f.kvShards ? f.kvShards(g, tp) : 1)
-                        + (f.perTokenFixedBytes ? f.perTokenFixedBytes(g) : 0));
+                        + (f.perTokenFixedBytes ? f.perTokenFixedBytes(g) : 0)) / (f.dcpShardable ? dcp : 1);
 }, 0);
 // decode 每请求每步在单卡上的 KV 读取,÷ 规则与上面同一条(ADR-0010 §3 / 0014)
-const decodeReadOnGpu = (g, ctx, kvB, tp) => { const f = FAMILY[g.family];
-  return (f.decodeReadPerReq ? f.decodeReadPerReq(g, ctx, kvB) / (f.kvShards ? f.kvShards(g, tp) : 1) : 0)
-       + (f.decodeReadFixedPerReq ? f.decodeReadFixedPerReq(g, ctx) : 0); };
+// DCP 下每卡只持有 1/DCP 的 token,indexer 只扫自己那份、top-k 也按份读,所以整项 ÷ DCP(下界口径)
+const decodeReadOnGpu = (g, ctx, kvB, tp, dcp = S.dcp) => { const f = FAMILY[g.family];
+  return ((f.decodeReadPerReq ? f.decodeReadPerReq(g, ctx, kvB) / (f.kvShards ? f.kvShards(g, tp) : 1) : 0)
+       + (f.decodeReadFixedPerReq ? f.decodeReadFixedPerReq(g, ctx) : 0)) / (f.dcpShardable ? dcp : 1); };
 // 「KV 按 kv head 切」的层组(gqa / qsa):复制因子、banner、head 整除检查都看它
 const KV_HEAD_GROUP = MD.layers.find(g => FAMILY[g.family].kvShards);
 M.gqa = !!KV_HEAD_GROUP;
+// DCP(ADR-0017):只在声明了 dcp: true 的模型上开放。DCP 的层组要有 heads(q gather / 输出合并的通信量用)
+const DCP_GROUPS = MD.layers.filter(g => FAMILY[g.family].dcpShardable);
+M.dcp = !!MD.dcp;
+if (M.dcp && (!DCP_GROUPS.length || DCP_GROUPS.some(g => !(g.heads > 0))))
+  throw new Error("dcp: true 的模型必须有 mla / dsa 层组,且这些层组要有 heads(config.json 的 num_attention_heads)");
 // TP 与 head 数的整除关系。只对声明了 head 数的层组检查(gqa / qsa 的 qHeads / kvHeads,linear 的 kHeads),
 // 没声明的模型这里永远为空,输出不变。不整除的切分引擎会拒绝启动,页面上按机械除法算出的数不代表可部署。
 function headSplitIssues(tp) {
@@ -549,6 +562,7 @@ const S = { instId: initInst,
             neFmt: MD.nonExpertFormats[0].id,          // 默认实际存储格式
             kvDt: MD.kvDtypes[0].id,                   // 默认引擎默认值(不加参数就是这一档)
             lookupPlace: LOOKUP_PLACES[0].id };        // 同上:vLLM 默认 offload(没有查表的模型上这个字段不起作用)
+S.dcp = M.dcp ? (MD.defaultParallel.dcp || 1) : 1;     // ADR-0017:DCP 复用 TP 的卡,不进 TP×DP×PP = 卡数
 
 const divisors = n => { const r = []; for (let i = 1; i <= n; i++) if (n % i === 0) r.push(i); return r; };
 // EP 的候选:整除 stage 且整除 routed expert 数;dense 模型没有专家,EP 恒为 1
@@ -599,7 +613,8 @@ function compute() {
   const kvBytesPerTokenGpu = kvBytesPerTokenOnGpu(kvDt.bytes, S.tp);
   // 同一个 token 的 KV 在 TP 组内存了几遍:MLA 系 = TP;GQA / QSA = TP ÷ min(TP, n_kv_heads)。
   // QSA 只按主 KV 数:它的 indexer key 总是复制 TP 份,混进来会得到 1.03 这种数,让「TP 超过 n_kv_heads」的判断失真。
-  const kvCopies = KV_HEAD_GROUP ? S.tp / FAMILY[KV_HEAD_GROUP.family].kvShards(KV_HEAD_GROUP, S.tp) : S.tp;
+  // DCP(ADR-0017)把 latent 系的复制份数从 TP 降到 TP ÷ DCP。
+  const kvCopies = KV_HEAD_GROUP ? S.tp / FAMILY[KV_HEAD_GROUP.family].kvShards(KV_HEAD_GROUP, S.tp) : S.tp / S.dcp;
 
   // 一个请求完整落在一个 DP rank 上,不能把它的 cache 除以 DP 均摊成分数请求。
   // KV 随上下文长度涨;÷TP 的规则按 family(见 kvBytesPerTokenOnGpu),MLA 系等价于不除。
@@ -739,6 +754,16 @@ function syncOptions(changed) {
   fillSelect(document.getElementById("dp"), divisors(W), S.dp);
   fillSelect(document.getElementById("pp"), divisors(W), S.pp);
   fillSelect(document.getElementById("ep"), epOpts, S.ep);
+  // DCP(ADR-0017):vLLM 要求 TP % DCP == 0;TP 变了就夹到不超过原值的最大约数
+  if (!M.dcp) S.dcp = 1;
+  else if (S.tp % S.dcp !== 0) S.dcp = Math.max(...divisors(S.tp).filter(d => d <= S.dcp));
+  fillSelect(document.getElementById("dcp"), divisors(S.tp), S.dcp);
+  document.getElementById("dcpCtl").style.display = M.dcp ? "" : "none";
+  document.getElementById("dcpLabel").title = L(
+    `DCP(decode context parallelism)复用 TP 组的卡,不增加卡数;必须整除 TP=${S.tp}。\n`
+    + `latent 与 indexer key 按 token 切成 DCP 份,KV 复制份数从 TP 降到 TP ÷ DCP。`,
+    `DCP (decode context parallelism) reuses the GPUs of the TP group and adds none; it must divide TP=${S.tp}.\n`
+    + `The latent and the indexer keys are split by token into DCP parts, so KV copies drop from TP to TP ÷ DCP.`);
   const eSel = document.getElementById("expFmt");
   eSel.innerHTML = (MD.expertFormats || []).map(f =>
     `<option value="${f.id}"${f.id === S.expFmt ? " selected" : ""}>${f.label}${fmtNativeOn(f.id) ? "" : L(` ✗ ${HW.spec.gpu} 无原生`, ` ✗ not native on ${HW.spec.gpu}`)}</option>`).join("");
@@ -767,7 +792,8 @@ function syncOptions(changed) {
   document.getElementById("util").value = String(S.util);
 
   document.getElementById("eq").innerHTML =
-    L(`TP <b>${S.tp}</b> × DP <b>${S.dp}</b> × PP <b>${S.pp}</b> = <b>${W}</b> 张 GPU`, `TP <b>${S.tp}</b> × DP <b>${S.dp}</b> × PP <b>${S.pp}</b> = <b>${W}</b> GPUs`);
+    L(`TP <b>${S.tp}</b> × DP <b>${S.dp}</b> × PP <b>${S.pp}</b> = <b>${W}</b> 张 GPU`, `TP <b>${S.tp}</b> × DP <b>${S.dp}</b> × PP <b>${S.pp}</b> = <b>${W}</b> GPUs`)
+    + (S.dcp > 1 ? L(`(DCP <b>${S.dcp}</b> 复用 TP 的卡)`, ` (DCP <b>${S.dcp}</b> reuses the TP GPUs)`) : "");
   document.getElementById("epLab").textContent = `≤ ${stage}`;
   document.getElementById("epLabel").title =
     L(`EP 上限 = 一个 pipeline stage 的卡数 = world ÷ PP = ${W} ÷ ${S.pp} = ${stage}\n`
@@ -889,6 +915,16 @@ function banners(C) {
   // 引擎实现上不支持的 PP(数据文件写明出处)。数字照机械除法算,但这个切分起不来
   if (S.pp > 1 && MD.ppUnsupported) out.push(["critical", "✕", L(`PP=${S.pp}:${MD.name} 目前在 vLLM 上起不来`, `PP=${S.pp}: ${MD.name} does not start on vLLM today`),
     L(`${MD.ppUnsupported} 下面的数字按机械除法算出,不代表可部署。`, `${MD.ppUnsupported} The numbers below are plain division and do not mean the configuration is deployable.`)]);
+
+  // DCP(ADR-0017):latent 系的 KV 复制份数从 TP 降到 TP ÷ DCP。两个方向都说:开了省多少、没开时能省多少
+  if (M.dcp && S.dcp > 1) out.push(["good", "✓", L(`DCP=${S.dcp}:KV 每 token 从复制 ${S.tp} 份降到 ${fsig(C.kvCopies)} 份`, `DCP=${S.dcp}: KV copies per token drop from ${S.tp} to ${fsig(C.kvCopies)}`),
+    L(`latent 与 indexer key 按 token 切到 DCP 组的 ${S.dcp} 张卡上,不增加卡数。代价是每个 ${kvFamilyName} 层多一次 q gather 与输出合并,`
+      + `roofline 的通信项只算了字节(估算),没算每层两次集合通信的延迟 —— 所以下界变低<b>不代表更快</b>:vLLM recipe 实测 DCP8 的 decode 比 TP8 慢 7–25%。DCP 买的是容量。`,
+      `The latent and the indexer keys are split by token over the ${S.dcp} GPUs of the DCP group, with no extra GPUs. The cost is one extra q gather and output merge per ${kvFamilyName} layer, `
+      + `the roofline communication term counts only its bytes (estimated), not the latency of two extra collectives per layer — so a lower bound that drops <b>does not mean faster</b>: the vLLM recipe measured DCP8 decode at 7–25% slower than TP8. What DCP buys is capacity.`)]);
+  else if (M.dcp && S.tp > 1) out.push(["info", "→", L(`DCP=1:KV 在 TP 组内复制 ${S.tp} 份`, `DCP=1: KV is replicated ${S.tp} times inside the TP group`),
+    L(`${kvFamilyName} 的 latent 被所有 head 共享,每张卡各存一份完整副本。把 DCP 开到 ${S.tp},每卡只存 1/${S.tp} 的 token,卡数不变(见 DCP 下拉框)。`,
+      `The ${kvFamilyName} latent is shared by all heads, so every GPU stores a full copy. With DCP set to ${S.tp}, each GPU stores only 1/${S.tp} of the tokens on the same GPUs (see the DCP dropdown).`)]);
 
   // GQA 的 KV 复制因子随 TP 变(ADR-0012):越过 n_kv_heads 才开始复制,两个方向都要说出来
   if (M.gqa) {
@@ -1196,13 +1232,13 @@ function render() {
         ${C.statePerReq ? `(KV ${(C.kvPerReq / 1e6).toFixed(1)} + ${STATE_LABEL} ${(C.statePerReq / 1e6).toFixed(1)})` : "(全是 KV,本模型没有每请求固定的 state)"}<br>
         当前设的 <b>${fint(C.conc)}</b> 路 ${fctx(C.ctx)} ${fits ? "装得下" : "<b style=\"color:var(--st-critical)\">装不下</b>"},
         ${M.gqa ? (C.kvCopies > 1 ? `KV 每 token 被复制 <b>${fsig(C.kvCopies)}</b> 份(TP ${S.tp} ÷ n_kv_heads)` : `KV 按 kv head 切开,TP 组内<b>不复制</b>`)
-                : `KV 每 token 被复制 <b>${S.tp}</b> 份(TP 组内)`},${M.windowBytesPerReq ? `滑窗 buffer 同样复制 <b>${S.tp}</b> 份` : M.headWindowBytesPerReq ? `滑窗层 KV 同样按 kv head 切${C.kvCopies > 1 ? `、复制 <b>${fsig(C.kvCopies)}</b> 份` : ""}` : M.stateBytesPerReq ? "state 不复制" : "没有 state"}`,
+                : S.dcp > 1 ? `KV 每 token 被复制 <b>${fsig(C.kvCopies)}</b> 份(TP ${S.tp} ÷ DCP ${S.dcp})` : `KV 每 token 被复制 <b>${S.tp}</b> 份(TP 组内)`},${M.windowBytesPerReq ? `滑窗 buffer 同样复制 <b>${S.tp}</b> 份` : M.headWindowBytesPerReq ? `滑窗层 KV 同样按 kv head 切${C.kvCopies > 1 ? `、复制 <b>${fsig(C.kvCopies)}</b> 份` : ""}` : M.stateBytesPerReq ? "state 不复制" : "没有 state"}`,
         `= ${ftok(C.kvCapacity)} full-context tokens · ${packingNote}<br>
         each request takes ${(C.perReq / 1e6).toFixed(1)} MB on every GPU of its DP group
         ${C.statePerReq ? `(KV ${(C.kvPerReq / 1e6).toFixed(1)} + ${STATE_LABEL} ${(C.statePerReq / 1e6).toFixed(1)})` : "(all KV; this model has no fixed per-request state)"}<br>
         the current <b>${fint(C.conc)}</b> requests at ${fctx(C.ctx)} ${fits ? "fit" : "<b style=\"color:var(--st-critical)\">do not fit</b>"};
         ${M.gqa ? (C.kvCopies > 1 ? `KV is replicated <b>${fsig(C.kvCopies)}</b> times per token (TP ${S.tp} ÷ n_kv_heads)` : `KV is split by kv head, <b>no replication</b> within the TP group`)
-                : `KV is replicated <b>${S.tp}</b> times per token (within the TP group)`}; ${M.windowBytesPerReq ? `the sliding-window buffer is also replicated <b>${S.tp}</b> times` : M.headWindowBytesPerReq ? `the sliding-window layers' KV is split by kv head too${C.kvCopies > 1 ? `, replicated <b>${fsig(C.kvCopies)}</b> times` : ""}` : M.stateBytesPerReq ? "state is not replicated" : "no state"}`)}</div>
+                : S.dcp > 1 ? `KV is replicated <b>${fsig(C.kvCopies)}</b> times per token (TP ${S.tp} ÷ DCP ${S.dcp})` : `KV is replicated <b>${S.tp}</b> times per token (within the TP group)`}; ${M.windowBytesPerReq ? `the sliding-window buffer is also replicated <b>${S.tp}</b> times` : M.headWindowBytesPerReq ? `the sliding-window layers' KV is split by kv head too${C.kvCopies > 1 ? `, replicated <b>${fsig(C.kvCopies)}</b> times` : ""}` : M.stateBytesPerReq ? "state is not replicated" : "no state"}`)}</div>
       </details>
     </div>
     <div class="tile">
@@ -1279,6 +1315,8 @@ function render() {
     <tbody>
       <tr><td>attention all-reduce</td><td>${S.tp === 1 ? 0 : M.layers * 2}</td><td>TP ${S.tp}</td>
           <td class="${tpX ? "xnode" : "innode"}">${S.tp === 1 ? noComm : tpX ? crossDom : inDom}</td></tr>
+      ${M.dcp ? `<tr><td>${L("DCP q gather + 输出合并", "DCP q gather + output merge")}</td><td>${S.dcp === 1 ? 0 : DCP_GROUPS.reduce((n, g) => n + g.count, 0) * 2}</td><td>DCP ${S.dcp}</td>
+          <td class="${S.dcp > HW.domain ? "xnode" : "innode"}">${S.dcp === 1 ? noComm : S.dcp > HW.domain ? crossDom : inDom}</td></tr>` : ""}
       ${M.dense
         ? `<tr><td>MoE all-to-all</td><td>0</td><td>—</td><td class="innode">${L("dense 模型,没有 MoE 层", "dense model, no MoE layers")}</td></tr>`
         : `<tr><td>${L("MoE all-to-all(dispatch+combine)", "MoE all-to-all (dispatch + combine)")}</td><td>${M.moeLayers * 2}</td><td>EP ${S.ep}</td>
@@ -1403,6 +1441,7 @@ function crossNodeOps() {
   let n = 0;
   if (S.tp > HW.domain) n += M.layers * 2;
   if (S.ep > HW.domain) n += M.moeLayers * 2;
+  if (S.dcp > HW.domain) n += DCP_GROUPS.reduce((k, g) => k + g.count, 0) * 2;
   if (S.pp > 1) n += S.pp - 1;
   return n;
 }
@@ -1410,6 +1449,7 @@ function crossNodeDesc() {
   const p = [];
   if (S.tp > HW.domain) p.push(`TP all-reduce ${M.layers * 2}`);
   if (S.ep > HW.domain) p.push(`EP all-to-all ${M.moeLayers * 2}`);
+  if (S.dcp > HW.domain) p.push(`DCP ${DCP_GROUPS.reduce((k, g) => k + g.count, 0) * 2}`);
   if (S.pp > 1) p.push(`PP send ${S.pp - 1}`);
   return p.length ? p.join(" + ") : L("全部通信留在 NVLink 域内", "All communication stays inside the NVLink domain");
 }
@@ -1480,14 +1520,20 @@ function roofTerms(C, conc, ctx, smooth = false, sp = HW.spec) {
   const tAR  = arLink ? arTraffic / arLink : 0;
   const tA2A = S.ep <= domain ? (nvl ? a2aTraffic / nvl : 0)
              : Math.max(nvl ? a2aTraffic * (1 - cross) / nvl : 0, a2aTraffic * cross / efa);
-  const commUnmodeled = !nvl && (S.tp > 1 || S.ep > 1);
-  const tComm = tAR + tA2A;
+  const commUnmodeled = !nvl && (S.tp > 1 || S.ep > 1 || S.dcp > 1);
+  // DCP(ADR-0017):每个 latent 层多一次 q all-gather + 一次输出合并(LSE reduce),组内 head 数 = 每卡 head × DCP;
+  // q 是吸收后的 latent 维(kv_lora + rope),输出是 kv_lora 维,BF16。走 TP 组同一条链路。估算,不含延迟。
+  const dcpTraffic = S.dcp > 1 ? DCP_GROUPS.reduce((t, g) => t + (g.count / S.pp) * (S.dcp - 1) / S.dcp
+                       * (g.heads / S.tp * S.dcp) * ((g.kvLoraRank + g.qkRopeDim) + g.kvLoraRank) * ACT, 0) * rankTok : 0;
+  const dcpLink = S.dcp <= domain ? nvl : (nvl ? efa : null);
+  const tDCP = dcpLink ? dcpTraffic / dcpLink : 0;
+  const tComm = tAR + tA2A + tDCP;
 
   const step = Math.max(tMem, tComp, tComm);
   const regime = step === tMem ? "mem" : step === tComp ? "comp" : "comm";
   return { stageTok, rankTok, groupTok, coverage, neRead, expRead, kvRead, kvPerReq, stateRW, winRead, memBytes, tMem,
            perExpertParams, expFlops, neBf16Flops, neFixFlops, expD, neD, fixD, tComp,
-           arTraffic, a2aTraffic, tAR, tA2A, tComm, arLink, cross, commUnmodeled,
+           arTraffic, a2aTraffic, dcpTraffic, tAR, tA2A, tDCP, tComm, arLink, cross, commUnmodeled,
            step, regime, itl: step * S.pp, tokPerSec: stageTok / step, userTokPerSec: 1 / (step * S.pp) };
 }
 // 拐点:算力项追上 HBM 项的并发。f(B) = tComp − tMem 是凸的(coverage 是凹的),从负到正最多穿一次,二分即可。
@@ -1571,9 +1617,13 @@ function parallelAlternatives(C, R, goal) {
   // 而页面自己的红字告警同时在说这个切分起不来。告警与枚举器必须用同一条约束。
   for (const tp of divisors(stage).filter(x => x <= HW.domain && !headSplitIssues(x).length)) {
     const dp = stage / tp;
-    for (const ep of epOptions(stage)) {
-      if (tp === S.tp && dp === S.dp && ep === S.ep) continue;
-      const state = { tp, dp, pp, ep };
+    // DCP(ADR-0017)只在「容量」目标下进搜索:它在 roofline 上的好处(每卡少读 KV)是真的,
+    // 代价却主要是每层两次集合通信的延迟,而延迟本页不算 —— recipe 实测 DCP8 decode 比 TP8 慢 7–25%。
+    // 让延迟 / 吞吐目标去搜 DCP,就是让搜索器利用缺项给出假优化(与上面固定 PP 同一个理由)。
+    const dcps = !M.dcp ? [1] : goal === "capacity" ? divisors(tp) : [tp % S.dcp === 0 ? S.dcp : 1];
+    for (const ep of epOptions(stage)) for (const dcp of dcps) {
+      if (tp === S.tp && dp === S.dp && ep === S.ep && dcp === S.dcp) continue;
+      const state = { tp, dp, pp, ep, dcp };
       const candidate = withParallelState(state, () => {
         const CC = compute();
         if (CC.used > CC.budget + 1 || CC.maxConc < CC.conc) return null;
@@ -1632,18 +1682,20 @@ function parallelCard(x, goal, C, R) {
   const mechanism = [];
   // 副本数按 family 算(ADR-0012):MLA 系 = TP,GQA = TP ÷ min(TP, n_kv_heads);GQA 上 TP4 → TP2 副本不变,这句就不出现
   if (x.C.kvCopies < C.kvCopies)
-    mechanism.push(L(`每路 KV 的跨卡副本从 ×${fsig(C.kvCopies)} 降到 ×${fsig(x.C.kvCopies)},同时 DP${S.dp} → DP${s.dp}`, `KV copies per request across GPUs drop from ×${fsig(C.kvCopies)} to ×${fsig(x.C.kvCopies)}, with DP${S.dp} → DP${s.dp}`));
+    mechanism.push(s.dcp !== S.dcp
+      ? L(`每路 KV 的跨卡副本从 ×${fsig(C.kvCopies)} 降到 ×${fsig(x.C.kvCopies)}(DCP${S.dcp} → DCP${s.dcp})`, `KV copies per request across GPUs drop from ×${fsig(C.kvCopies)} to ×${fsig(x.C.kvCopies)} (DCP${S.dcp} → DCP${s.dcp})`)
+      : L(`每路 KV 的跨卡副本从 ×${fsig(C.kvCopies)} 降到 ×${fsig(x.C.kvCopies)},同时 DP${S.dp} → DP${s.dp}`, `KV copies per request across GPUs drop from ×${fsig(C.kvCopies)} to ×${fsig(x.C.kvCopies)}, with DP${S.dp} → DP${s.dp}`));
   if (x.C.lookup > C.lookup + 1024 * 1024)
     mechanism.push(L(`代价是每卡${MD.tpShardedShort || "按 TP 切的查表"} ${fgib(C.lookup)} → ${fgib(x.C.lookup)} GiB`, `the cost is ${MD.tpShardedShort || "the TP-sharded lookup table"} per GPU ${fgib(C.lookup)} → ${fgib(x.C.lookup)} GiB`));
   else if (x.C.lookup + 1024 * 1024 < C.lookup)
     mechanism.push(L(`每卡${MD.tpShardedShort || "按 TP 切的查表"} ${fgib(C.lookup)} → ${fgib(x.C.lookup)} GiB`, `${MD.tpShardedShort || "TP-sharded lookup table"} per GPU ${fgib(C.lookup)} → ${fgib(x.C.lookup)} GiB`));
   return `<article class="ra-par-card">
-    <div class="ra-par-title">TP${s.tp} / DP${s.dp} / PP${s.pp} / EP${s.ep}</div>
+    <div class="ra-par-title">TP${s.tp} / DP${s.dp} / PP${s.pp} / EP${s.ep}${s.dcp > 1 ? ` / DCP${s.dcp}` : ""}</div>
     <div class="ra-par-metric">${metric}</div>
     <div class="ra-par-copy">${L(`${trade};${mechanism.length ? mechanism.join(";") + ";" : ""}${topology.join("、")},通信下界 ${fms(x.R.tComm)} ms。仅表示当前模型下界的 Pareto 改善。`,
                                   `${trade}; ${mechanism.length ? mechanism.join("; ") + "; " : ""}${topology.join(", ")}, communication lower bound ${fms(x.R.tComm)} ms. This is only a Pareto improvement of this model's lower bound.`)}</div>
     <button type="button" class="ra-apply" data-roof-parallel
-      data-tp="${s.tp}" data-dp="${s.dp}" data-pp="${s.pp}" data-ep="${s.ep}">${L("应用到页面", "Apply to page")}</button>
+      data-tp="${s.tp}" data-dp="${s.dp}" data-pp="${s.pp}" data-ep="${s.ep}" data-dcp="${s.dcp}">${L("应用到页面", "Apply to page")}</button>
   </article>`;
 }
 function renderRoofActions(C, R) {
@@ -1832,6 +1884,9 @@ function roofVerdict(C, R, ridge) {
          + ` 换机器动得了这个数的是 dense TFLOPS,不是 HBM 带宽。`,
              `<b>Compute bound.</b> ITL grows linearly with concurrency (compute is ${pct(R.tComp)} of the step);${ridgeTxt}`
          + ` On other hardware, dense TFLOPS moves this number, not HBM bandwidth.`);
+  if (R.tDCP > R.tAR && R.tDCP > R.tA2A)
+    return L(`<b>通信受限。</b>瓶颈是 DCP 的 q gather + 输出合并(占 step ${pct(R.tComm)});动得了这个数的是 DCP 度数,不是 HBM 也不是 TFLOPS。`,
+             `<b>Communication bound.</b> The bottleneck is the DCP q gather + output merge (${pct(R.tComm)} of the step); what moves this number is the DCP degree, not HBM or TFLOPS.`);
   const ar = R.tAR >= R.tA2A, xdom = ar ? S.tp > HW.domain : S.ep > HW.domain;
   return L(`<b>通信受限。</b>瓶颈是 ${ar ? "TP all-reduce" : "EP all-to-all"}(占 step ${pct(R.tComm)}${xdom ? ",且走了 EFA 跨域" : ""});`
        + `动得了这个数的是${ar ? " TP 度数" : " EP 是否出 NVLink 域"},不是 HBM 也不是 TFLOPS。`,
@@ -1907,8 +1962,8 @@ function renderRoof(C) {
     if (f.decodeReadPerReq) {
       const v = R.rankTok * g.count * decodeReadOnGpu(g, C.ctx, C.kvDt.bytes, S.tp) / S.pp;
       row(L(`这 ${fint(R.rankTok)} 路请求的 ${g.family.toUpperCase()} KV`, `${g.family.toUpperCase()} KV of these ${fint(R.rankTok)} requests`),
-        L(`${f.decodeReadDesc(g, C.ctx, C.kvDt.bytes)};× ${fint(R.rankTok)} 路${ppTxt}。${f.kvTpDesc ? f.kvTpDesc(g, S.tp) : "latent 是所有 head 共享的,TP 内每卡读一份完整副本"}`,
-          `${f.decodeReadDesc(g, C.ctx, C.kvDt.bytes)}; × ${fint(R.rankTok)} requests${ppTxt}. ${f.kvTpDesc ? f.kvTpDesc(g, S.tp) : "the latent is shared by all heads, so every GPU in TP reads a full copy"}`)
+        L(`${f.decodeReadDesc(g, C.ctx, C.kvDt.bytes)};× ${fint(R.rankTok)} 路${ppTxt}。${f.kvTpDesc ? f.kvTpDesc(g, S.tp) : S.dcp > 1 && f.dcpShardable ? `DCP ${S.dcp} 把 token 切开,每卡只读自己那 1/${S.dcp}` : "latent 是所有 head 共享的,TP 内每卡读一份完整副本"}`,
+          `${f.decodeReadDesc(g, C.ctx, C.kvDt.bytes)}; × ${fint(R.rankTok)} requests${ppTxt}. ${f.kvTpDesc ? f.kvTpDesc(g, S.tp) : S.dcp > 1 && f.dcpShardable ? `DCP ${S.dcp} splits the tokens, so each GPU reads only its own 1/${S.dcp}` : "the latent is shared by all heads, so every GPU in TP reads a full copy"}`)
         + (MD.kvDtypeFixed ? "" : L(`(KV dtype 当前按 ${C.kvDt.label},<span class="pv pv-e">估算</span>)`, ` (KV dtype now ${C.kvDt.label}, <span class="pv pv-e">estimated</span>)`)),
         fb(v), fms(v / hbm));
     }
@@ -1949,7 +2004,7 @@ function renderRoof(C) {
     `${fsig(R.expFlops / 1e9)} GFLOP`, fms(R.expFlops / (T[R.expD] * 1e12)));
 
   // (3) 通信
-  grp(L(`通信:字节 ÷ 链路带宽,不含延迟`, `Communication: bytes ÷ link bandwidth, no latency`), fb(R.arTraffic + R.a2aTraffic), R.tComm, "comm");
+  grp(L(`通信:字节 ÷ 链路带宽,不含延迟`, `Communication: bytes ÷ link bandwidth, no latency`), fb(R.arTraffic + R.a2aTraffic + R.dcpTraffic), R.tComm, "comm");
   const noBw = L("PCIe,无带宽数据,按 0 计", "PCIe, no bandwidth data, counted as 0");
   row("TP all-reduce",
     S.tp > 1 ? L(`${M.layers / S.pp} 层 × 2 次 × ${fint(R.rankTok)} token × hidden ${fint(M.hidden)} × 2 B,ring 每卡收 + 发 = 4(TP−1)/TP 倍;÷ ${R.arLink ? arLinkDesc : noBw}`,
@@ -1961,6 +2016,15 @@ function renderRoof(C) {
                  `${M.moeLayers / S.pp} layers × 2 (dispatch + combine) × ${fint(R.stageTok)} tokens × top-${M.topk} × latent ${fint(M.moeLatent)} × 2 B × ${((S.ep - 1) / S.ep * 100).toFixed(0)}% leaving the GPU ÷ ${C.stage} GPUs, receive + send × 2; ÷ ${sp.p2p.type === "nvswitch" ? a2aLinkDesc : noBw} (uniform routing, BF16, <span class="pv pv-e">estimated</span>)`)
              : M.dense ? L("dense 模型,没有 MoE 层", "dense model, no MoE layers") : L("EP = 1,没有 all-to-all", "EP = 1, no all-to-all"),
     fb(R.a2aTraffic), fms(R.tA2A));
+  // DCP 这一行只在开放 DCP 的模型上出现(ADR-0017),其余模型表格不变
+  if (M.dcp) {
+    const g0 = DCP_GROUPS[0];
+    row("DCP q gather + LSE reduce",
+      S.dcp > 1 ? L(`${DCP_GROUPS.reduce((n, g) => n + g.count, 0) / S.pp} 层 × ${fint(R.rankTok)} token × (每卡 ${g0.heads / S.tp} head × DCP ${S.dcp})× (q ${g0.kvLoraRank + g0.qkRopeDim} + 输出 ${g0.kvLoraRank}) × 2 B × (DCP−1)/DCP;÷ ${sp.p2p.type !== "nvswitch" ? noBw : S.dcp <= HW.domain ? `NVSwitch ${sp.p2p.gbs} GB/s` : L(`EFA 每卡份额 ${efaGBs} GB/s`, `per-GPU EFA share ${efaGBs} GB/s`)}(<span class="pv pv-e">估算</span>)`,
+                    `${DCP_GROUPS.reduce((n, g) => n + g.count, 0) / S.pp} layers × ${fint(R.rankTok)} tokens × (${g0.heads / S.tp} heads per GPU × DCP ${S.dcp}) × (q ${g0.kvLoraRank + g0.qkRopeDim} + output ${g0.kvLoraRank}) × 2 B × (DCP−1)/DCP; ÷ ${sp.p2p.type !== "nvswitch" ? noBw : S.dcp <= HW.domain ? `NVSwitch ${sp.p2p.gbs} GB/s` : L(`EFA 每卡份额 ${efaGBs} GB/s`, `per-GPU EFA share ${efaGBs} GB/s`)} (<span class="pv pv-e">estimated</span>)`)
+                : L("DCP = 1,没有这项通信", "DCP = 1, no such communication"),
+      fb(R.dcpTraffic), fms(R.tDCP));
+  }
 
   document.getElementById("rooftbl").innerHTML = `
     <table>
@@ -2020,7 +2084,7 @@ function bind(id, key, parse = Number) {
     S[key] = parse(e.target.value); syncOptions(key); render(); markPreset();
   });
 }
-["n","tp","dp","pp","ep"].forEach(id => bind(id, id));
+["n","tp","dp","pp","ep","dcp"].forEach(id => bind(id, id));
 document.getElementById("instId").addEventListener("change", e => {
   S.instId = e.target.value; syncOptions("instId"); render(); markPreset();
 });
@@ -2058,6 +2122,7 @@ roofActionsEl.addEventListener("click", e => {
       dp: Number(parallel.dataset.dp),
       pp: Number(parallel.dataset.pp),
       ep: Number(parallel.dataset.ep),
+      dcp: Number(parallel.dataset.dcp),
     });
     syncOptions("preset");
     render();
@@ -2088,7 +2153,7 @@ document.getElementById("presets").addEventListener("click", e => {
   // util / 上下文 / 两个 dtype / 两个权重格式一律「不」重置 —— 它们是页面的全局口径,
   // 你拖到 1M 上下文就是想在 1M 下比较几个切分,预设不该把它拽回去。
   // 代价是按钮上的路数必须现算(下面 markPreset),不能写死在数据文件里。
-  Object.assign(S, { instId: p.inst, n: p.n, tp: p.tp, dp: p.dp, pp: p.pp, ep: p.ep,
+  Object.assign(S, { instId: p.inst, n: p.n, tp: p.tp, dp: p.dp, pp: p.pp, ep: p.ep, dcp: p.dcp || 1,
                      concIdx: concIdxForDp(p.dp) });
   syncOptions("preset"); syncLoadLabels(); render(); markPreset();
 });
@@ -2096,8 +2161,8 @@ document.getElementById("presets").addEventListener("click", e => {
 // 在当前口径下算某个预设的账。临时替换 S 的切分字段再还原 —— compute() 只读不写,
 // 且不触碰 epClamp,所以这样借用是安全的。
 function presetCompute(p) {
-  const keep = { instId: S.instId, n: S.n, tp: S.tp, dp: S.dp, pp: S.pp, ep: S.ep };
-  Object.assign(S, { instId: p.inst, n: p.n, tp: p.tp, dp: p.dp, pp: p.pp, ep: p.ep });
+  const keep = { instId: S.instId, n: S.n, tp: S.tp, dp: S.dp, pp: S.pp, ep: S.ep, dcp: S.dcp };
+  Object.assign(S, { instId: p.inst, n: p.n, tp: p.tp, dp: p.dp, pp: p.pp, ep: p.ep, dcp: p.dcp || 1 });
   const C = compute();
   Object.assign(S, keep);
   return C;
@@ -2108,7 +2173,7 @@ function markPreset() {
   document.querySelectorAll("#presets button").forEach((b, i) => {
     const p = PRESETS[i];
     b.setAttribute("aria-pressed", String(p.inst === S.instId && p.n === S.n
-      && p.tp === S.tp && p.dp === S.dp && p.pp === S.pp && p.ep === S.ep));
+      && p.tp === S.tp && p.dp === S.dp && p.pp === S.pp && p.ep === S.ep && (p.dcp || 1) === S.dcp));
     // 机型不是当前选中的 → 变淡,提示「点它会连机型一起换」
     b.setAttribute("data-off", p.inst === S.instId ? "0" : "1");
 
@@ -2122,7 +2187,7 @@ function markPreset() {
     }
     b.setAttribute("title", L(
       `${p.name}\n${p.inst} ×${p.n} = ${p.n * REG.instances[p.inst].gpusPerInstance} 卡 · `
-      + `TP${p.tp}/DP${p.dp}/PP${p.pp}/EP${p.ep}\n`
+      + `TP${p.tp}/DP${p.dp}/PP${p.pp}/EP${p.ep}${(p.dcp || 1) > 1 ? `/DCP${p.dcp}` : ""}\n`
       + `—— 以下按当前口径算,口径一改这些数就变 ——\n`
       + `util ${utilLab} · 上下文 ${ctxLab} · KV ${C.kvDt.label}${M.dense ? "" : ` · expert ${C.expFmt.label}`} · ${NE_LABEL} ${C.neFmt.label}\n`
       + `最大并发 ${mc >= 1 ? fint(mc) + " 路" : "不足 1 路(装不下)"}`
@@ -2130,7 +2195,7 @@ function markPreset() {
       + `单卡权重 + overhead ${fgib(C.attn + C.expert + C.lookup + C.oh)} GiB / 预算 ${fgib(C.budget)} GiB`
       + (C.lookup > 0 ? `(其中${LOOKUP_SHORT} ${fgib(C.lookup)} GiB)` : ""),
       `${p.name}\n${p.inst} ×${p.n} = ${p.n * REG.instances[p.inst].gpusPerInstance} GPUs · `
-      + `TP${p.tp}/DP${p.dp}/PP${p.pp}/EP${p.ep}\n`
+      + `TP${p.tp}/DP${p.dp}/PP${p.pp}/EP${p.ep}${(p.dcp || 1) > 1 ? `/DCP${p.dcp}` : ""}\n`
       + `— computed under the current assumptions; change them and these numbers change —\n`
       + `util ${utilLab} · context ${ctxLab} · KV ${C.kvDt.label}${M.dense ? "" : ` · expert ${C.expFmt.label}`} · ${NE_LABEL} ${C.neFmt.label}\n`
       + `Max concurrency ${mc >= 1 ? fint(mc) + " reqs" : "under 1 (does not fit)"}`

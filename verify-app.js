@@ -68,6 +68,51 @@ const CASES = [
     // 64 路 × 128K:每步读 97.7 GiB(MLA 全量 KV 59.7 GiB 是大头)→ 21.9 ms,HBM 受限;
     // 权重读取与 KV 读取相等的临界上下文约 98K。4096 路内到不了算力受限。
     roof: { conc: 64, stepMs: "21.9", regime: "mem", ridge: "never", kvCross: 98332 } },
+  // ---- Kimi K3.1 Pro(2026-12-04,ADR-0017)。期望值全部来自独立手算(/private/tmp 里的 Python,先复现了 K3 的口径):
+  //   预算 b300 275040 MiB ÷1024 ×0.90 = 241.73 GiB;非 expert 114,761,311,232 B ÷TP8 = 13.36;expert 1347.0 ÷EP8 = 168.38;
+  //   +12 overhead → 每卡余量 47.99 GiB。每 token = 24 层 × (576 × 2 + indexer 132) = 30,816 B(BF16)/ 16,992 B(FP8)。
+  //   DCP=1:每路 131,072 × 30,816 = 3.7617 GiB(latent 每卡一份)+ KDA state 0.4043 ÷TP8 = 0.0505 → floor(47.99 / 3.812) = **12**。
+  //   DCP=8:latent 与 indexer key ÷8 → 每路 0.4702 + 0.0505 = 0.5207 → **92**。FP8 KV:22 / 154。
+  { model: "kimi-k3.1-pro", label: "1×p6-b300 TP8/DP1/EP8(recipe 基线,DCP1)",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, dcp: 1, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [30816, 12], fp8: [16992, 22] },
+    // 预设顺序同数据文件:b300 TP8 / +DCP8 / TP4×DP2 / b200 两台 / +DCP8 / p5en 四台 / +DCP8
+    expectPresets: [12, 92, 16, 26, 198, 60, 456],
+    // 8 路 × 128K:每卡读 非 expert 13.36 + 命中的 expert + KV(indexer 全扫 + top-2048 latent)→ 5.62 ms,HBM 受限。
+    roof: { conc: 8, stepMs: "5.62", regime: "mem", ridge: "never", kvCross: 1471574 } },
+  { model: "kimi-k3.1-pro", label: "1×p6-b300 TP8/DP1/EP8 + DCP8",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, dcp: 8, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [30816, 92], fp8: [16992, 154] },
+    // 同 8 路:KV 读取 ÷8,通信多出 DCP 的 q gather + 输出合并 24 层 × 96 head × 1,088 × 2 B × 7/8 × 8 token ÷ 1800 GB/s;
+    // 下界 5.62 → 5.19 ms(只算字节;recipe 实测 DCP8 反而慢 7–25%,见 banner)。临界上下文也推远 8 倍左右。
+    roof: { conc: 8, stepMs: "5.19", regime: "mem", ridge: "never", kvCross: 11897705 } },
+  { model: "kimi-k3.1-pro", label: "1×p6-b300 TP4×DP2/EP8 + DCP4",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 4, dp: 2, pp: 1, ep: 8, dcp: 4, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [30816, 66], fp8: [16992, 110] } },
+  { model: "kimi-k3.1-pro", label: "2×p6-b200 TP8×DP2/EP16 + DCP8",
+    state: { instId: "p6-b200.48xlarge", n: 2, tp: 8, dp: 2, pp: 1, ep: 16, dcp: 8, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [30816, 198], fp8: [16992, 332] } },
+  { model: "kimi-k3.1-pro", label: "4×p5en TP8×DP4/EP32 + DCP8",
+    state: { instId: "p5en.48xlarge", n: 4, tp: 8, dp: 4, pp: 1, ep: 32, dcp: 8, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [30816, 456], fp8: [16992, 764] } },
+  // PP 与 DCP 叠加:权重 ÷PP2、每路 KV ÷PP2 ÷DCP8
+  { model: "kimi-k3.1-pro", label: "PP2 2×p6-b300 TP8/DP1/PP2/EP8 + DCP8",
+    state: { instId: "p6-b300.48xlarge", n: 2, tp: 8, dp: 1, pp: 2, ep: 8, dcp: 8, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [30816, 533], fp8: [16992, 896] } },
+  // 1M 上下文:DCP1 只有 1 路,DCP8 有 12 路
+  { model: "kimi-k3.1-pro", label: "1×p6-b300 TP8 + DCP8 · 1M", ctxIdx: 10,
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, dcp: 8, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [30816, 12], fp8: [16992, 22] } },
+  { model: "kimi-k3.1-pro", label: "1×p6-b300 TP8 DCP1 · 1M", ctxIdx: 10,
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, dcp: 1, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [30816, 1], fp8: [16992, 2] } },
+  // K3 也开放了 DCP(Kimi-K3 recipe 有 DCP8 / DCP16):MLA 的 27,648 B/token ÷8
+  { model: "kimi-k3", label: "4×p5en TP8×DP4/EP32 + DCP8",
+    state: { instId: "p5en.48xlarge", n: 4, tp: 8, dp: 4, pp: 1, ep: 32, dcp: 8, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [27648, 500], fp8: [13824, 908] } },
+  { model: "kimi-k3", label: "1×p6-b300 TP8/EP8 + DCP8",
+    state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, dcp: 8, neFmt: "bf16", expFmt: "mxfp4" },
+    expect: { bf16: [27648, 101], fp8: [13824, 183] } },
   { model: "glm-5.3-flash", label: "1×p5en TP8/DP1/EP8(KV ×8)",
     state: { instId: "p5en.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, neFmt: "native", expFmt: "fp8" },
     expect: { bf16: [11616, 53], fp8: [5984, 102] },
@@ -467,7 +512,7 @@ for (const kv of ["bf16", "fp8"]) {
                             totalDeltaBytes: gpuTotal - C.totalUsed,
                             peakUsedGiB: C.used / GIB, minUsedGiB: C.minUsed / GIB,
                             lookupGiB: C.lookup / GIB,
-                            tp: S.tp, dp: S.dp, pp: S.pp, ep: S.ep });
+                            tp: S.tp, dp: S.dp, pp: S.pp, ep: S.ep, dcp: S.dcp });
   render();
   // 决策层(延迟目标)与通信表都要在 render() 之后读:此前 insightHtml 在 render() 之前取,
   // 拿到的是上一次渲染的内容(首轮是页面默认状态),延迟目标那一栏的断言其实没对着用例状态查
@@ -542,7 +587,7 @@ if (${JSON.stringify(c.model)} === "kimi-k3") {
 
   const [b, f] = globalThis.__probe;
   // syncOptions 可能会夹取 TP/DP/PP/EP —— 若被改动说明用例本身写了个非法组合
-  for (const p of [b, f]) for (const k of ["tp", "dp", "pp", "ep"])
+  for (const p of [b, f]) for (const k of ["tp", "dp", "pp", "ep", ...(c.state.dcp !== undefined ? ["dcp"] : [])])
     if (p[k] !== c.state[k]) fail.push(`用例的 ${k}=${c.state[k]} 被夹到 ${p[k]},组合非法`);
   for (const [kv, [bytes, conc]] of Object.entries(c.expect)) {
     const p = globalThis.__probe.find(x => x.kv === kv);
@@ -638,11 +683,12 @@ if (${JSON.stringify(c.model)} === "kimi-k3") {
   if (capacityInsight.includes("data-roof-parallel")) {
     if (!capacityInsight.includes(`data-pp="${c.state.pp}"`))
       fail.push(`${c.model} 同机型建议 v1 应固定当前 PP=${c.state.pp}`);
-    if (capacityInsight.includes(`data-tp="${c.state.tp}" data-dp="${c.state.dp}" data-pp="${c.state.pp}" data-ep="${c.state.ep}"`))
+    if (capacityInsight.includes(`data-tp="${c.state.tp}" data-dp="${c.state.dp}" data-pp="${c.state.pp}" data-ep="${c.state.ep}" data-dcp="${c.state.dcp || 1}"`))
       fail.push(`${c.model} 同机型切分候选不应重复当前切分`);
   }
 
-  if (c.model === "kimi-k3") {
+  // 这一组断言对着的是「推荐 4×p5en TP8/DP4/EP32」那条(64 路 roof);DCP 用例(ADR-0017)不走这里
+  if (c.model === "kimi-k3" && c.label.startsWith("推荐")) {
     if (!capacityInsight.includes("data-roof-parallel"))
       fail.push("Kimi 容量目标下没有可应用的同机型并行切分");
     if (!String(globalThis.__defaultInsight || "").includes("没有可信的同机型切分改善"))

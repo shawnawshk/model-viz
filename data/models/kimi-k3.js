@@ -25,6 +25,7 @@ REG.models["kimi-k3"] = {
   // ---- 层结构:分段列表,混合注意力是常态而非特例 ----
   layers: [
     { count: 24, family: "mla",    kvLoraRank: 512, qkRopeDim: 64,
+      heads: 96,                // num_attention_heads;只用于 DCP 的 q gather / 输出合并通信量(ADR-0017)
       note: "Gated MLA,full attention。latent 被所有 head 共享 → TP 内每卡各存一份完整副本" },
     { count: 69, family: "linear", heads: 96, headDim: 128, stateDtypeBytes: 4,
       note: "KDA 线性注意力。recurrent state 与序列长度无关,per-head 可按 TP 切分,不复制" },
@@ -40,6 +41,9 @@ REG.models["kimi-k3"] = {
     { id: "bf16", label: "BF16(引擎默认)",   labelEn: "BF16 (engine default)", bytes: 2 },
     { id: "fp8",  label: "FP8(需显式开启)", labelEn: "FP8 (opt-in)",          bytes: 1 },
   ],
+
+  // ---- DCP(ADR-0017):vLLM 的 Kimi-K3 recipe 有 DCP8 / DCP16 配置(GB200 / GB300 / MI355X),所以本页开放这个输入。
+  dcp: true,
 
   moe: {
     layers: 92,            // first_k_dense_replace = 1
