@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-en-doc-title="Key concepts — sharding, attention and the GPU memory math">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>关键概念 — 并行切分、attention 与显存账</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<!-- 字体走 Google Fonts;离线或被墙时回退到系统字体栈,display=swap 保证文字先出、不白屏 -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script>window.REG = { instances: {}, models: {} };</script>
+<script src="i18n.js"></script>
+<script src="data/instances.js"></script>
+<script src="data/models/kimi-k3.js"></script>
+<script src="data/models/kimi-k3.1-pro.js"></script>
+<script src="data/models/glm-5.3-flash.js"></script>
+<script src="data/models/glm-5.3.js"></script>
+<script src="data/models/deepseek-v4.1-flash.js"></script>
+<script src="data/models/qwen3.8-27b.js"></script>
+<script src="data/models/qwen3.8-flash-next.js"></script>
+<script src="data/models/ergo.js"></script>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body class="catalog concepts-page">
+<aside class="sidebar" id="sidebar" aria-label="主导航" data-en-aria-label="Main navigation">
+  <a class="brand" href="index.html" aria-label="model-viz"><span class="brand-mark"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" stroke="currentColor" stroke-width="1.6"/><path d="M9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3" stroke="currentColor" stroke-width="1.6"/></svg></span><span class="brand-name">model-viz</span></a>
+  <p class="brand-sub" data-en="LLM sharding &amp; GPU memory lab">LLM 并行与显存实验室</p>
+  <nav class="nav-main">
+    <a class="nav-link" href="index.html" aria-label="模型概览" title="模型概览" data-en-aria-label="Models" data-en-title="Models"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.5"/></svg><span class="nav-text" data-en="Models">模型概览</span></a>
+    <a class="nav-link" href="index.html#hardware" aria-label="机型目录" title="机型目录" data-en-aria-label="Instance types" data-en-title="Instance types"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2" stroke="currentColor" stroke-width="1.5"/><rect x="3" y="14" width="18" height="7" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M6 6.5h.01M6 17.5h.01M10 6.5h7M10 17.5h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><span class="nav-text" data-en="Instance types">机型目录</span></a>
+    <a class="nav-link" href="concepts.html" aria-current="page" aria-label="计算说明" title="计算说明" data-en-aria-label="Method notes" data-en-title="Method notes"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 3h10l4 4v14H5V3zM14 3v5h5M8 12h8M8 16h6" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg><span class="nav-text" data-en="Method notes">计算说明</span></a>
+  </nav>
+  <p class="nav-label" data-en="Model workspaces">模型工作区</p>
+  <nav class="model-nav" id="model-nav" aria-label="按 provider 选择模型" data-en-aria-label="Models by provider"></nav>
+  <div class="sidebar-bottom"><div class="sidebar-note" data-en="<strong>Make every GPU's memory visible</strong>GPU memory feasibility and decode lower bounds<br>Calibrate by measuring on the target instance"><strong>让每张 GPU 的开销可见</strong>显存可行性与 decode 理论下界<br>结果需在目标机型上实测校准</div></div>
+</aside>
+<div class="shell">
+<header class="workspace-header">
+  <div class="breadcrumb"><button class="sidebar-toggle" id="sidebar-toggle" type="button" aria-controls="sidebar" aria-expanded="true" aria-label="收起侧边栏" title="收起侧边栏" data-en-aria-label="Collapse sidebar" data-en-title="Collapse sidebar"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M9 4v16" stroke="currentColor" stroke-width="1.5"/><path class="toggle-chevron" d="m16 9-3 3 3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button><a href="index.html" data-en="Workspace">工作区</a><span aria-hidden="true">/</span><span class="crumb-current" data-en="Key concepts">关键概念</span></div>
+  <div class="header-actions"><span class="local-label" data-en="Runs locally">本地计算</span><a class="ghost icon-link" href="https://github.com/shawnawshk/model-viz" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="在 GitHub 查看源码:shawnawshk/model-viz" data-en-aria-label="GitHub repository" data-en-title="View source on GitHub: shawnawshk/model-viz"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg></a><select class="ghost lang-select" id="lang" aria-label="语言 / Language" data-en-aria-label="Language"></select><button class="ghost" id="theme" type="button" data-en="Dark mode">切换深色</button></div>
+</header>
+<main class="wrap concepts">
+  <section class="cx-hero" aria-labelledby="cx-title">
+    <h1 id="cx-title" data-en="Key concepts">关键概念</h1>
+    <p data-en="Every number on the model pages comes from three questions: how the GPUs split the work, how much KV each attention type stores per token, and how one GPU's memory adds up. This page explains the three. The examples use real models from this site; their numbers are computed from the same data files as the model pages.">模型页上的每个数，都来自三个问题：几张卡怎么分工、每种 attention 每个 token 存多少 KV、一张卡的显存怎么算账。这一页把这三件事讲清楚。例子都用本站收录的真实模型，数字和模型页读的是同一份数据文件，打开页面时现算。</p>
+    <nav class="cx-toc" aria-label="本页目录" data-en-aria-label="On this page">
+      <a href="#parallel" data-en="1 · Parallel dimensions">1 · 并行维度</a>
+      <a href="#attention" data-en="2 · Attention types and KV">2 · attention 类型与 KV</a>
+      <a href="#memory" data-en="3 · The GPU memory math">3 · 显存账怎么算</a>
+    </nav>
+  </section>
+
+  <section class="cx-sec" aria-labelledby="parallel">
+    <h2 id="parallel" data-en="1 · Parallel dimensions: who holds what">1 · 并行维度：谁存什么</h2>
+    <div id="cx-parallel"></div>
+  </section>
+
+  <section class="cx-sec" aria-labelledby="attention">
+    <h2 id="attention" data-en="2 · Attention types: how much KV each token stores, and whether TP can split it">2 · attention 类型：每个 token 存多少 KV，TP 切不切得开</h2>
+    <div id="cx-attention"></div>
+  </section>
+
+  <section class="cx-sec" aria-labelledby="memory">
+    <h2 id="memory" data-en="3 · The GPU memory math: from physical memory to concurrency">3 · 显存账：从物理显存到并发路数</h2>
+    <div id="cx-memory"></div>
+  </section>
+
+  <nav class="docs" id="documents" aria-label="设计文档" data-en-aria-label="Design documents">
+    <span class="lbl" data-en="Further reading">更多文档</span>
+    <a href="https://github.com/shawnawshk/model-viz/blob/main/docs/glossary.md" data-en="Glossary and units (Chinese)">领域词汇与单位</a>
+    <a href="https://github.com/shawnawshk/model-viz/blob/main/docs/instance-specs.md" data-en="Instance specs and sources (Chinese)">机型规格与来源</a>
+    <a href="https://github.com/shawnawshk/model-viz/blob/main/docs/measurements.md" data-en="Measurements and calibration (Chinese)">实测与校准记录</a>
+    <a href="https://github.com/shawnawshk/model-viz/tree/main/docs/adr" data-en="Design decisions (Chinese)">设计决策</a>
+  </nav>
+  <footer class="page-footer"><span id="foot"></span><span>model-viz</span></footer>
+</main>
+</div>
+<script>
+"use strict";
+// 关键概念页(ADR-0018)。正文里的数字一律从 data 文件现算,不手写 ——
+// 写死的数迟早与模型页对不上。verify-app.js 读 window.CONCEPT_CHECKS,把这些数拿去跟引擎(app.html)逐个对账。
+const GIB = 1024 ** 3;
+I18N.applyStatic();
+I18N.bindSwitcher(document.getElementById("lang"));
+
+const fint = n => Math.round(n).toLocaleString("en-US");
+const fg = (b, d = 2) => (b / GIB).toFixed(d);
+const MODELS = REG.models;
+const K3 = MODELS["kimi-k3"], K31 = MODELS["kimi-k3.1-pro"], QW = MODELS["qwen3.8-27b"];
+const B300 = REG.instances["p6-b300.48xlarge"], P5EN = REG.instances["p5en.48xlarge"];
+const grp = (m, fam) => m.layers.find(g => g.family === fam);
+const QG = grp(QW, "gqa"), K3M = grp(K3, "mla"), K31D = grp(K31, "dsa"), K3L = grp(K3, "linear");
+
+// 每 token 每层的 KV 字节(BF16 = 2 B)。只覆盖本页举例用到的三个 family,完整规则在 app.html 的 FAMILY 表
+const perLayer = {
+  gqa: (g, b) => 2 * g.kvHeads * g.headDim * b,
+  mla: (g, b) => (g.kvLoraRank + g.qkRopeDim) * b,
+  dsa: (g, b) => (g.kvLoraRank + g.qkRopeDim) * b + g.indexerElems * g.indexerBytes + (g.indexerScaleBytes || 0),
+};
+const kvPerToken = (m, b) => m.layers.filter(g => perLayer[g.family]).reduce((s, g) => s + g.count * perLayer[g.family](g, b), 0);
+const statePerReq = m => m.layers.filter(g => g.family === "linear").reduce((s, g) => s + g.count * g.heads * g.headDim * g.headDim * g.stateDtypeBytes, 0);
+
+// ---- 示意图小件 ----
+const gpus = (n, cell, cls = "") => `<div class="cx-gpus ${cls}" style="--n:${n}">${Array.from({ length: n }, (_, i) =>
+  `<div class="cx-gpu"><span class="cx-gl">GPU ${i}</span>${cell(i)}</div>`).join("")}</div>`;
+const strip = (n, on, color = "var(--series-attn)") => `<div class="cx-strip" style="--n:${n}">${Array.from({ length: n }, (_, j) =>
+  `<i${on(j) ? ` style="background:${color}"` : ""}></i>`).join("")}</div>`;
+const card = (title, rows, diagram, foot = "") => `<article class="cx-card">
+  <h3>${title}</h3>
+  <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
+  ${diagram ? `<div class="cx-fig">${diagram}</div>` : ""}
+  ${foot ? `<p class="cx-foot">${foot}</p>` : ""}
+</article>`;
+const K_SPLIT = L("切什么", "What is split"), K_COPY = L("复制什么", "What is replicated"), K_COMM = L("每步通信", "Communication per step"), K_LIM = L("上限", "Limit");
+
+// ---------------- 1 · 并行维度 ----------------
+const nExp = K3.moe.experts, expPer = nExp / 8;
+document.getElementById("cx-parallel").innerHTML = `
+  <p class="cx-lead">${L(`一个大模型一张卡放不下，就得切。下面五种切法可以叠加，每一种回答的都是同一个问题：<b>这张卡上放的是哪一部分，哪些东西每张卡都得存一份</b>。示意图都画 8 张卡（一台 8 卡机器）。`,
+    `When a large model does not fit on one GPU, it has to be split. The five ways below can be combined, and each answers the same question: <b>which part lives on this GPU, and what has to be stored on every GPU</b>. Every diagram shows 8 GPUs (one 8-GPU instance).`)}</p>
+  <div class="cx-cards">
+  ${card(L("TP · 张量并行", "TP · tensor parallelism"), [
+      [K_SPLIT, L("每个权重矩阵按列 / 行切成 TP 份，attention 按 head 分", "each weight matrix is cut into TP pieces by column / row; attention is split by head")],
+      [K_COPY, L("按 head 切不开的东西：MLA / DSA 的 latent KV（见第 2 节）", "anything that cannot be split by head: the MLA / DSA latent KV (see section 2)")],
+      [K_COMM, L(`每层 2 次 all-reduce，${K3.name} 是 ${K3.totalLayers} × 2 = ${K3.totalLayers * 2} 次`, `2 all-reduces per layer; ${K3.totalLayers} × 2 = ${K3.totalLayers * 2} for ${K3.name}`)],
+      [K_LIM, L("NVLink 域的卡数。跨出 NVLink 域，all-reduce 就得走慢得多的网卡（EFA）", "the GPU count of the NVLink domain. Outside it, the all-reduces go over the much slower network (EFA)")],
+    ], gpus(8, i => strip(8, j => j === i)),
+    L("每张卡拿到每个矩阵的 1/8。", "Each GPU gets 1/8 of every matrix."))}
+  ${card(L("DP · 数据并行", "DP · data parallelism"), [
+      [K_SPLIT, L("请求：每个 DP 组各自接一批请求，互不通信", "requests: each DP group takes its own requests, with no communication between groups")],
+      [K_COPY, L("整套（非 expert）权重：每个 DP 组存一份", "the whole (non-expert) weights: one copy per DP group")],
+      [K_COMM, L("组与组之间 0", "0 between groups")],
+      [K_LIM, L("显存：组越多，权重复制得越多", "GPU memory: more groups means more weight copies")],
+    ], gpus(8, i => `<span class="cx-tag" style="--c:${i < 4 ? "var(--series-attn)" : "var(--series-kv)"}">DP ${Math.floor(i / 4)}</span>` + strip(4, j => j === i % 4, i < 4 ? "var(--series-attn)" : "var(--series-kv)")),
+    L("TP4 × DP2：两组各存一整份权重，每组 4 张卡内再按 TP 切。推理里的 DP 不同步梯度，跟训练里的 DP 不是一回事。", "TP4 × DP2: each of the two groups stores a full copy of the weights, split by TP over its 4 GPUs. DP in inference syncs no gradients and is not the same thing as DP in training."))}
+  ${card(L("PP · 流水线并行", "PP · pipeline parallelism"), [
+      [K_SPLIT, L("层：前一半层放一组卡，后一半放另一组", "layers: the first half on one group of GPUs, the second half on another")],
+      [K_COPY, L("无；但只挂在少数几层上的大表（如 engram）切不开，全落在某一段", "nothing; but a big table that hangs on a few layers (such as an engram) cannot be split and lands entirely in one stage")],
+      [K_COMM, L(`段与段之间点对点传激活，每 token 只有 hidden 那么大（${K3.name} 是 ${fint(K3.hidden)} 维）`, `point-to-point activations between stages, only hidden-sized per token (${fint(K3.hidden)} dims for ${K3.name})`)],
+      [K_LIM, L("流水线气泡：段越多越难填满，本站不建模这一项", "pipeline bubbles: more stages are harder to keep full; not modeled on this site")],
+    ], gpus(8, i => `<span class="cx-tag" style="--c:${i < 4 ? "var(--series-attn)" : "var(--series-expert)"}">${L(`段 ${i < 4 ? 1 : 2}`, `S${i < 4 ? 1 : 2}`)}</span>` + strip(2, j => j === (i < 4 ? 0 : 1), i < 4 ? "var(--series-attn)" : "var(--series-expert)")),
+    L("PP2 × TP4：GPU 0–3 是第 1 段，存前一半层；GPU 4–7 是第 2 段，存后一半。", "PP2 × TP4: GPUs 0–3 are stage 1 (S1) with the first half of the layers; GPUs 4–7 are stage 2 (S2) with the second half."))}
+  ${card(L("EP · 专家并行", "EP · expert parallelism"), [
+      [K_SPLIT, L(`MoE 的 routed expert：${K3.name} 每层 ${fint(nExp)} 个，EP8 时每卡 ${fint(expPer)} 个`, `the MoE routed experts: ${fint(nExp)} per layer for ${K3.name}, ${fint(expPer)} per GPU at EP8`)],
+      [K_COPY, L("EP 小于一段的卡数时，同一批专家会存好几遍", "when EP is smaller than the GPUs in a stage, the same experts are stored several times")],
+      [K_COMM, L("每个 MoE 层 2 次 all-to-all（把 token 发给专家、再收回来）", "2 all-to-alls per MoE layer (send tokens to their experts, then collect them)")],
+      [K_LIM, L("必须整除专家数，且不超过一段的卡数", "must divide the expert count and not exceed the GPUs in a stage")],
+    ], gpus(8, i => `<span class="cx-tag" style="--c:var(--series-expert)">${fint(i * expPer)}–${fint((i + 1) * expPer - 1)}</span>` + strip(8, j => j === i, "var(--series-expert)")),
+    L("格子里是每卡存的专家编号。expert 是 MoE 模型权重的大头，所以 EP 决定了每卡要背多少权重。", "The labels are the expert numbers each GPU holds. Experts are most of a MoE model's weights, so EP decides how much weight each GPU carries."))}
+  ${card(L("DCP · decode 上下文并行", "DCP · decode context parallelism"), [
+      [K_SPLIT, L("KV cache 按 token 切：第 0、8、16… 个 token 放 GPU 0，第 1、9、17… 个放 GPU 1", "the KV cache by token: tokens 0, 8, 16… go to GPU 0, tokens 1, 9, 17… to GPU 1")],
+      [K_COPY, L("无：它正是用来消掉 MLA / DSA 在 TP 下的 KV 副本", "nothing: it exists to remove the MLA / DSA KV copies under TP")],
+      [K_COMM, L(`每个 attention 层 2 次：收齐 q（all-gather）、合并各卡结果（LSE reduce）。${K31.name} 是 ${K31D.count} × 2 = ${K31D.count * 2} 次`, `2 per attention layer: gather q (all-gather) and merge each GPU's result (LSE reduce). ${K31D.count} × 2 = ${K31D.count * 2} for ${K31.name}`)],
+      [K_LIM, L("复用 TP 的卡，不增加卡数，必须整除 TP", "reuses the TP GPUs, adds none, and must divide TP")],
+    ], gpus(8, i => strip(16, j => j % 8 === i, "var(--series-kv)")),
+    L("每格是一个 token。合并靠 softmax 可以分段算：每段多记一个 LSE（分数总和的对数），按比例合起来与一次算完完全相同，不是近似。代价主要是这些通信的延迟，所以 DCP 换来的是容量，不是速度。", "Each cell is one token. The merge works because softmax can be computed in pieces: each piece keeps one extra LSE (log of its score sum), and the weighted combination equals computing it in one go, exactly, not an approximation. The cost is mostly the latency of this communication, so DCP buys capacity, not speed."))}
+  </div>`;
+
+// ---------------- 2 · attention 类型 ----------------
+const q = QG.qHeads, kvh = QG.kvHeads, per = q / kvh;
+const COLORS = ["var(--series-attn)", "var(--series-expert)", "var(--series-kv)", "var(--series-kda)", "var(--series-lookup)", "var(--overhead)"];
+const headRow = (n, colorOf, label) => `<div class="cx-heads"><span class="cx-hl">${label}</span><div class="cx-hbox" style="--n:${n}">${Array.from({ length: n }, (_, i) =>
+  `<i style="background:${colorOf(i)}"></i>`).join("")}</div></div>`;
+const qwKv = kvPerToken(QW, 2), k3Kv = kvPerToken(K3, 2), k31Kv = kvPerToken(K31, 2);
+const qwLayer = perLayer.gqa(QG, 2), k3Layer = perLayer.mla(K3M, 2), k31Layer = perLayer.dsa(K31D, 2);
+const idxB = K31D.indexerElems * K31D.indexerBytes + (K31D.indexerScaleBytes || 0);
+const copies = tp => Math.max(1, tp / kvh);
+const ctx = 131072;
+const k31Read = K31D.count * (ctx * idxB + Math.min(ctx, K31D.indexTopk) * (K31D.kvLoraRank + K31D.qkRopeDim) * 2);
+const k3Read = ctx * k3Kv;
+const k3State = statePerReq(K3);
+document.getElementById("cx-attention").innerHTML = `
+  <p class="cx-lead">${L(`attention 生成每个新 token 时，都要拿当前的 q 和之前所有 token 的 K、V 算一遍。那些 K、V 存在显存里，就是 <b>KV cache</b>，上下文越长、并发越多，它越大。不同 attention 设计的差别，就在于每个 token 存多少、存的东西能不能跟着 TP 切开。`,
+    `Each time attention generates a new token, it combines the current q with the K and V of every earlier token. Those K and V live in GPU memory: the <b>KV cache</b>. It grows with context length and concurrency. Attention designs differ in how much each token stores, and in whether what it stores can be split by TP.`)}</p>
+
+  <h3 class="cx-h3">${L("MHA → GQA：让几个 q head 共用一套 K/V", "MHA → GQA: let several q heads share one set of K/V")}</h3>
+  <div class="cx-two">
+    <div>
+      <p>${L(`<b>MHA</b>（多头注意力）每个 q head 配一套自己的 K/V，KV 最大；<b>MQA</b> 让所有 q head 共用一套，KV 最小但效果会掉；<b>GQA</b>（分组查询注意力）取中间：把 q head 分组，每组共用一套。`,
+        `<b>MHA</b> (multi-head attention) gives every q head its own K/V, the largest KV; <b>MQA</b> makes all q heads share one set, the smallest KV but with a quality cost; <b>GQA</b> (grouped-query attention) sits in between: q heads are grouped and each group shares one set.`)}</p>
+      <p>${L(`${QW.name} 有 ${q} 个 q head、${kvh} 个 kv head，每 ${per} 个 q head 共用一个 kv head（下图同色）。每 token 每层存 <code>2 × ${kvh} × ${QG.headDim} × 2 B = ${fint(qwLayer)} B</code>（K 和 V 各一份、BF16），${QG.count} 层合计 <b>${fint(qwKv)} B</b>。`,
+        `${QW.name} has ${q} q heads and ${kvh} kv heads, so every ${per} q heads share one kv head (same colour below). Each token stores <code>2 × ${kvh} × ${QG.headDim} × 2 B = ${fint(qwLayer)} B</code> per layer (one K and one V, BF16), <b>${fint(qwKv)} B</b> over ${QG.count} layers.`)}</p>
+    </div>
+    <div class="cx-fig">
+      ${headRow(q, i => COLORS[Math.floor(i / per) % COLORS.length], L(`${q} 个 q head`, `${q} q heads`))}
+      ${headRow(kvh, i => COLORS[i % COLORS.length], L(`${kvh} 个 kv head`, `${kvh} kv heads`))}
+    </div>
+  </div>
+
+  <h3 class="cx-h3">${L("GQA 遇上 TP：切到 kv head 数为止，再往上就复制", "GQA meets TP: it splits up to the kv head count, and beyond that it replicates")}</h3>
+  <p>${L(`GQA 的 K/V 本来就按 kv head 分开存，TP 按 head 切卡时 KV 跟着一起切开，整个 TP 组加起来正好一份。TP 超过 kv head 数就切不动了，只能把 kv head 复制：<code>复制份数 = max(1, TP ÷ kv head 数)</code>。`,
+    `GQA stores K/V separately per kv head, so when TP splits the heads the KV splits with them and the TP group holds exactly one copy. Once TP exceeds the kv head count it cannot split further and the kv heads are replicated: <code>copies = max(1, TP ÷ kv heads)</code>.`)}</p>
+  <div class="cx-fig cx-wide">
+    <div class="cx-figcap">${L(`TP${kvh}：每卡 ${q / kvh} 个 q head + 1 个 kv head，KV 不复制`, `TP${kvh}: ${q / kvh} q heads + 1 kv head per GPU, no KV replication`)}</div>
+    ${gpus(kvh, i => `<span class="cx-tag" style="--c:${COLORS[i % COLORS.length]}">kv ${i}</span>`, "cx-gpus-sm")}
+    <div class="cx-figcap">${L(`TP8：每卡 ${q / 8} 个 q head，${kvh} 个 kv head 不够分，每个存 ${copies(8)} 份`, `TP8: ${q / 8} q heads per GPU; ${kvh} kv heads are not enough to go round, so each is stored ${copies(8)} times`)}</div>
+    ${gpus(8, i => `<span class="cx-tag" style="--c:${COLORS[Math.floor(i / (8 / kvh)) % COLORS.length]}">kv ${Math.floor(i / (8 / kvh))}</span>`, "cx-gpus-sm")}
+  </div>
+  <table class="cx-tbl"><thead><tr><th>TP</th>${[1, 2, 4, 8].map(t => `<th>${t}</th>`).join("")}</tr></thead>
+    <tbody><tr><td>${L(`${QW.name} 的 KV 复制份数`, `${QW.name} KV copies`)}</td>${[1, 2, 4, 8].map(t => `<td>${copies(t)}</td>`).join("")}</tr></tbody></table>
+  <p class="cx-note">${L(`所以这个模型的 TP 开到 ${kvh} 最合适：再往上权重还在变小，KV 却开始翻倍。`, `So TP ${kvh} is the sweet spot for this model: beyond it the weights still shrink, but the KV starts doubling.`)}</p>
+
+  <h3 class="cx-h3">${L("MLA：压成一个 latent，所有 head 共用，TP 切不开", "MLA: compress into one latent shared by every head, which TP cannot split")}</h3>
+  <p>${L(`MLA（multi-head latent attention）不存每个 head 的 K/V，而是存一个压缩后的 latent，所有 head 从它解出自己的 K/V。${K3.name} 每层是 <code>(${K3M.kvLoraRank} + ${K3M.qkRopeDim}) × 2 B = ${fint(k3Layer)} B</code>，${K3M.count} 层合计 <b>${fint(k3Kv)} B</b>，比 GQA 小得多。`,
+    `MLA (multi-head latent attention) does not store per-head K/V; it stores one compressed latent from which every head decodes its own K/V. For ${K3.name} that is <code>(${K3M.kvLoraRank} + ${K3M.qkRopeDim}) × 2 B = ${fint(k3Layer)} B</code> per layer, <b>${fint(k3Kv)} B</b> over ${K3M.count} layers, far smaller than GQA.`)}</p>
+  <p>${L(`代价是：latent 不属于任何一个 head，TP 按 head 切卡时切不开它，<b>TP 组里每张卡都存一份完整的 latent</b>，复制份数 = TP。DCP 就是为这个问题来的：改成按 token 切，复制份数变成 TP ÷ DCP。`,
+    `The cost: the latent belongs to no single head, so splitting by head cannot split it, and <b>every GPU in the TP group stores a full copy of the latent</b>: copies = TP. DCP exists for this: it splits by token instead, and copies become TP ÷ DCP.`)}</p>
+  <div class="cx-fig cx-wide">
+    <div class="cx-figcap">${L("TP8、DCP1：8 张卡各存全部 token 的 latent（8 份）", "TP8, DCP1: all 8 GPUs store the latent of every token (8 copies)")}</div>
+    ${gpus(8, () => strip(16, () => true, "var(--series-kv)"), "cx-gpus-sm")}
+    <div class="cx-figcap">${L("TP8 + DCP8：每张卡只存 1/8 的 token（1 份）", "TP8 + DCP8: each GPU stores only 1/8 of the tokens (1 copy)")}</div>
+    ${gpus(8, i => strip(16, j => j % 8 === i, "var(--series-kv)"), "cx-gpus-sm")}
+  </div>
+
+  <h3 class="cx-h3">${L("DSA：MLA 加一个 indexer，稀疏只省带宽、不省显存", "DSA: MLA plus an indexer; sparsity saves bandwidth, not GPU memory")}</h3>
+  <p>${L(`DSA（DeepSeek Sparse Attention）在 MLA 上加了一个 lightning indexer：它给所有历史 token 打分，attention 只看分数最高的 ${fint(K31D.indexTopk)} 个。indexer 自己也要为每个 token 存一个 key（${K31.name} 是 ${fint(idxB)} B）。${K31.name} 每层 <code>${fint(k3Layer)} + ${fint(idxB)} = ${fint(k31Layer)} B</code>，${K31D.count} 层合计 <b>${fint(k31Kv)} B</b>。`,
+    `DSA (DeepSeek Sparse Attention) adds a lightning indexer to MLA: it scores every earlier token, and attention only looks at the top ${fint(K31D.indexTopk)}. The indexer stores its own key per token (${fint(idxB)} B for ${K31.name}). ${K31.name} stores <code>${fint(k3Layer)} + ${fint(idxB)} = ${fint(k31Layer)} B</code> per layer, <b>${fint(k31Kv)} B</b> over ${K31D.count} layers.`)}</p>
+  <p>${L(`容易误会的一点：<b>稀疏不省显存</b>。只看 ${fint(K31D.indexTopk)} 个，但哪 ${fint(K31D.indexTopk)} 个每一步都会变，所以所有 token 仍然得留在显存里 —— ${K31.name} 的 KV 反而比 ${K3.name} 大。省的是 decode 时每步要读的量：${ctx / 1024}K 上下文下每个请求每步约读 ${fg(k31Read)} GiB，全读 latent 的 ${K3.name} 要读 ${fg(k3Read)} GiB。`,
+    `The common misreading: <b>sparsity saves no GPU memory</b>. Attention looks at only ${fint(K31D.indexTopk)} tokens, but which ones changes every step, so every token must stay in memory — ${K31.name} has more KV than ${K3.name}. What it saves is how much each decode step reads: at ${ctx / 1024}K context each request reads about ${fg(k31Read)} GiB per step, against ${fg(k3Read)} GiB for ${K3.name}, which reads the whole latent.`)}</p>
+
+  <h3 class="cx-h3">${L("线性注意力（KDA / GDN）：不存 KV，存一个定长 state", "Linear attention (KDA / GDN): no KV, a fixed-size state instead")}</h3>
+  <p>${L(`线性注意力不保留每个 token 的 K/V，而是把历史压进一个固定大小的 recurrent state，所以它<b>不随上下文变长</b>。${K3.name} 的 ${K3L.count} 个 KDA 层每个请求共 <code>${K3L.count} × ${K3L.heads} × ${K3L.headDim} × ${K3L.headDim} × ${K3L.stateDtypeBytes} B</code> ≈ ${fg(k3State)} GiB。state 是按 head 分的，TP 能真正切开、不复制。混合模型（${K3.name}、${QW.name}）把少数全注意力层和大量线性层交替排，长上下文下 KV 才主要来自那些全注意力层。`,
+    `Linear attention keeps no per-token K/V; it compresses the history into a fixed-size recurrent state, so it <b>does not grow with context</b>. The ${K3L.count} KDA layers of ${K3.name} take <code>${K3L.count} × ${K3L.heads} × ${K3L.headDim} × ${K3L.headDim} × ${K3L.stateDtypeBytes} B</code> ≈ ${fg(k3State)} GiB per request in total. The state is per head, so TP truly splits it with no copies. Hybrid models (${K3.name}, ${QW.name}) interleave a few full-attention layers with many linear layers, so at long context the KV comes mainly from the full-attention layers.`)}</p>
+
+  <table class="cx-tbl cx-sum"><thead><tr>
+    <th>${L("类型", "Type")}</th><th>${L("每 token 每层存什么", "What each token stores per layer")}</th><th>${L("例子（BF16）", "Example (BF16)")}</th><th>${L("TP 组里存几份", "Copies in the TP group")}</th></tr></thead>
+    <tbody>
+      <tr><td>GQA</td><td>${L("每个 kv head 的 K + V", "K + V of every kv head")}</td><td>${QW.name}${L("：", ": ")}${fint(qwLayer)} B × ${QG.count}</td><td><code>max(1, TP ÷ ${kvh})</code></td></tr>
+      <tr><td>MLA</td><td>${L("一个 latent（所有 head 共用）", "one latent (shared by every head)")}</td><td>${K3.name}${L("：", ": ")}${fint(k3Layer)} B × ${K3M.count}</td><td><code>TP ÷ DCP</code></td></tr>
+      <tr><td>DSA</td><td>${L("latent + indexer key", "latent + indexer key")}</td><td>${K31.name}${L("：", ": ")}${fint(k31Layer)} B × ${K31D.count}</td><td><code>TP ÷ DCP</code></td></tr>
+      <tr><td>${L("线性（KDA / GDN）", "Linear (KDA / GDN)")}</td><td>${L("不按 token 存，每请求一个定长 state", "nothing per token; one fixed-size state per request")}</td><td>${K3.name}${L("：", ": ")}${fg(k3State)} GiB ${L("/ 请求", "/ request")}</td><td>${L("1（按 head 切）", "1 (split by head)")}</td></tr>
+    </tbody></table>
+  <p class="cx-note">${L("本站还收录了 QSA、CSA2、滑窗等变体，规则写在各自模型页的「计算口径与假设」里。", "This site also covers variants such as QSA, CSA2 and sliding windows; their rules are in the \"assumptions\" section of each model page.")}</p>`;
+
+// ---------------- 3 · 显存账 ----------------
+// 例子:K3.1 Pro 一台 b300,TP8 / EP8,128K 上下文,util 0.90,BF16 KV。DCP1 与 DCP8 并排。
+const EX = { inst: B300, tp: 8, dp: 1, ep: 8, util: 0.9, ctx };
+const phys = EX.inst.gpuMemMiB * 1048576, budget = phys * EX.util;
+const neB = K31.weights.nonExpertBf16Params * 2 + K31.weights.nonExpertFixedBytes;
+const attn = neB / EX.tp, expert = K31.weights.expertBytes / EX.ep, oh = 12 * GIB;
+const spare = budget - attn - expert - oh;
+const st = statePerReq(K31) / EX.tp;
+const lane = dcp => { const kv = EX.ctx * k31Kv / dcp, pr = kv + st, n = Math.floor(spare / pr) * EX.dp; return { kv, pr, n }; };
+const d1 = lane(1), d8 = lane(8);
+window.CONCEPT_CHECKS = [
+  { model: "kimi-k3.1-pro", label: "关键概念页 · 显存账例子 DCP1", state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, dcp: 1, neFmt: "bf16", expFmt: "mxfp4" }, bf16: [k31Kv, d1.n] },
+  { model: "kimi-k3.1-pro", label: "关键概念页 · 显存账例子 DCP8", state: { instId: "p6-b300.48xlarge", n: 1, tp: 8, dp: 1, pp: 1, ep: 8, dcp: 8, neFmt: "bf16", expFmt: "mxfp4" }, bf16: [k31Kv, d8.n] },
+  { model: "kimi-k3", label: "关键概念页 · MLA 每 token", bytes: k3Kv },
+  { model: "qwen3.8-27b", label: "关键概念页 · GQA 每 token", bytes: qwKv },
+];
+const step = (n, title, calc, val) => `<li><span class="cx-n">${n}</span><div><b>${title}</b><div class="cx-calc">${calc}</div></div><span class="cx-v">${val}</span></li>`;
+const gibU = b => `${fg(b)} GiB`;
+document.getElementById("cx-memory").innerHTML = `
+  <p class="cx-lead">${L(`模型页的头号数字「最大并发」是这样一步步算出来的。例子：<b>${K31.name}，一台 ${EX.inst.gpu} × 8（p6-b300），TP${EX.tp} / EP${EX.ep}，${EX.ctx / 1024}K 上下文，显存利用率 ${EX.util.toFixed(2)}，BF16 KV</b>。下面每个数都是单卡的。`,
+    `This is how the headline number on a model page, max concurrency, is built step by step. Example: <b>${K31.name} on one ${EX.inst.gpu} × 8 (p6-b300), TP${EX.tp} / EP${EX.ep}, ${EX.ctx / 1024}K context, memory utilization ${EX.util.toFixed(2)}, BF16 KV</b>. Every number below is per GPU.`)}</p>
+  <ol class="cx-steps">
+    ${step(1, L("物理显存", "Physical GPU memory"), L(`${fint(EX.inst.gpuMemMiB)} MiB（取 AWS API，不取厂商标称）`, `${fint(EX.inst.gpuMemMiB)} MiB (from the AWS API, not the vendor's nominal figure)`), gibU(phys))}
+    ${step(2, L("引擎能用的预算", "Budget the engine may use"), L(`× gpu_memory_utilization ${EX.util.toFixed(2)}`, `× gpu_memory_utilization ${EX.util.toFixed(2)}`), gibU(budget))}
+    ${step(3, L("非 expert 权重", "Non-expert weights"), L(`${fg(neB, 1)} GiB ÷ TP${EX.tp}（attention、shared expert、embedding 等，按 TP 切；DP 每组一份）`, `${fg(neB, 1)} GiB ÷ TP${EX.tp} (attention, shared experts, embedding and so on, split by TP; one copy per DP group)`), "− " + gibU(attn))}
+    ${step(4, L("expert 权重", "Expert weights"), L(`${fg(K31.weights.expertBytes, 1)} GiB ÷ EP${EX.ep}`, `${fg(K31.weights.expertBytes, 1)} GiB ÷ EP${EX.ep}`), "− " + gibU(expert))}
+    ${step(5, L("激活 + 通信 buffer（overhead）", "Activations + communication buffers (overhead)"), L("固定按 12 GiB 计。这是未校准的假设：GLM-5.3-Flash / TP8 / p5en 上实测是 6.98 GiB，不能外推到别的配置", "a fixed 12 GiB. This is an uncalibrated assumption: measured at 6.98 GiB on GLM-5.3-Flash / TP8 / p5en, which does not extrapolate to other configurations"), "− " + gibU(oh))}
+    ${step(6, L("剩给 KV 和 state", "Left for KV and state"), L("预算减去上面三项", "the budget minus the three items above"), "= " + gibU(spare))}
+    ${step(7, L("每个请求吃多少", "What each request takes"), L(`KV：${fint(EX.ctx)} token × ${fint(k31Kv)} B ÷ DCP（DCP1 时每卡一份完整 latent）+ KDA state ${fg(statePerReq(K31))} GiB ÷ TP${EX.tp}`, `KV: ${fint(EX.ctx)} tokens × ${fint(k31Kv)} B ÷ DCP (at DCP1 every GPU holds a full latent) + KDA state ${fg(statePerReq(K31))} GiB ÷ TP${EX.tp}`),
+      `DCP1 ${gibU(d1.pr)}<br>DCP8 ${gibU(d8.pr)}`)}
+    ${step(8, L("最大并发", "Max concurrency"), L(`⌊ 剩余 ÷ 每请求 ⌋ × DP${EX.dp}。一个请求只能整个落在一个 DP 组里，所以先向下取整再乘 DP`, `⌊ left ÷ per request ⌋ × DP${EX.dp}. A request lives entirely in one DP group, so round down first, then multiply by DP`),
+      `DCP1 <b>${fint(d1.n)}</b><br>DCP8 <b>${fint(d8.n)}</b>`)}
+  </ol>
+  <p class="cx-note">${L(`想自己改参数看变化：<a href="app.html?model=kimi-k3.1-pro">打开 ${K31.name} 的模型页</a>，点「b300 一台 TP8 + DCP8」预设。`, `To change the inputs yourself: <a href="app.html?model=kimi-k3.1-pro">open the ${K31.name} model page</a> and click the "One b300 node TP8 + DCP8" preset.`)}</p>
+
+  <div class="cx-cards cx-cards-3">
+  ${card(L("单位是 GiB，不是 GB", "The unit is GiB, not GB"), [], "",
+    L(`1 GiB = 1024³ 字节，比十进制的 1 GB 大 7.4%。厂商标称的「GB」有时是 GiB、有时是十进制，所以本站只信 AWS API 给的 MiB：p5en 每卡 ${fint(P5EN.gpuMemMiB)} MiB = ${fg(P5EN.gpuMemMiB * 1048576, 1)} GiB。`,
+      `1 GiB = 1024³ bytes, 7.4% more than a decimal GB. Vendors' "GB" is sometimes GiB and sometimes decimal, so this site trusts only the MiB from the AWS API: ${fint(P5EN.gpuMemMiB)} MiB = ${fg(P5EN.gpuMemMiB * 1048576, 1)} GiB per GPU on p5en.`))}
+  ${card(L("KV 的 dtype 是启动参数", "The KV dtype is a launch flag"), [], "",
+    L(`KV 存 BF16 还是 FP8，由引擎的 <code>--kv-cache-dtype</code> 决定，不写在模型里。它让每 token 的 KV 差一倍、并发也差将近一倍，所以模型页把它做成可选输入，默认取引擎默认的 BF16。`,
+      `Whether KV is stored in BF16 or FP8 is set by the engine's <code>--kv-cache-dtype</code>, not by the model. It changes KV per token by a factor of 2 and concurrency by nearly as much, so the model pages make it an input, defaulting to the engine's BF16.`))}
+  ${card(L("权重有三种切法", "Weights split three ways"), [], "",
+    L("非 expert ÷ TP ÷ PP；expert ÷ EP ÷ PP；少数模型带的大查表（engram / n-gram 表）只 ÷ TP、不 ÷ PP，而且可以放在 host 内存里。放错一类，显存就算错。", "Non-expert ÷ TP ÷ PP; experts ÷ EP ÷ PP; the big lookup tables a few models carry (engram / n-gram tables) ÷ TP only, not ÷ PP, and they can live in host memory. Put a weight in the wrong class and the memory math is wrong."))}
+  </div>`;
+
+document.getElementById("foot").textContent = L(
+  `${Object.keys(MODELS).length} 个模型 · 本页数字打开时由 data 文件现算,与模型页同源`,
+  `${Object.keys(MODELS).length} models · the numbers on this page are computed from the data files on load, the same source as the model pages`);
+
+// ---- 主题:与首页 / 模型页共用同一个键 ----
+const themeBtn = document.getElementById("theme");
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  themeBtn.textContent = t === "dark" ? L("切换浅色", "Light mode") : L("切换深色", "Dark mode");
+}
+themeBtn.addEventListener("click", () => {
+  const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  setTheme(t);
+  try { localStorage.setItem("viz-theme", t); } catch (e) { /* file:// 下可能被禁,忽略 */ }
+});
+const qsTheme = new URLSearchParams(location.search).get("theme");
+let saved = null; try { saved = localStorage.getItem("viz-theme"); } catch (e) {}
+setTheme(["light","dark"].includes(qsTheme) ? qsTheme
+  : ["light","dark"].includes(saved) ? saved
+  : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+</script>
+<script src="sidebar.js"></script>
+</body>
+</html>

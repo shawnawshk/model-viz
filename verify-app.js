@@ -33,7 +33,7 @@ if (inline.length !== 2 || srcs[0] !== "i18n.js" || srcs[1] !== "data/instances.
 }
 
 // 两个页面里静态引用的 assets/ 文件必须存在 —— 图片路径写错,页面上只是一个空框,不会报错
-for (const page of ["app.html", "index.html"])
+for (const page of ["app.html", "index.html", "concepts.html"])
   for (const [, ref] of fs.readFileSync(path.join(ROOT, page), "utf8").matchAll(/(?:src|href)="(assets\/[^"]+)"/g))
     if (!fs.existsSync(path.join(ROOT, ref))) throw new Error(`${page} 引用的 ${ref} 不存在`);
 
@@ -42,6 +42,11 @@ const idxSrcs = [...fs.readFileSync(path.join(ROOT, "index.html"), "utf8")
   .matchAll(/<script[^>]*\bsrc="([^"]+)"/g)].map(m => m[1]);
 if (idxSrcs.join(",") !== srcs.join(","))
   throw new Error(`index.html 的 data 文件与 app.html 不一致:\n  app:   ${srcs.join(", ")}\n  index: ${idxSrcs.join(", ")}`);
+// 关键概念页(ADR-0018)同理:它的数字从 data 文件现算,挂的文件必须与模型页一致
+const cxSrcs = [...fs.readFileSync(path.join(ROOT, "concepts.html"), "utf8")
+  .matchAll(/<script[^>]*\bsrc="([^"]+)"/g)].map(m => m[1]);
+if (cxSrcs.join(",") !== srcs.join(","))
+  throw new Error(`concepts.html 的 data 文件与 app.html 不一致:\n  app:      ${srcs.join(", ")}\n  concepts: ${cxSrcs.join(", ")}`);
 
 // ---- 用例:两档 KV dtype 下的 B/token 与最大并发。反事实必须互为对方。----
 // 默认口径 util 0.90、ctxIdx 7(128K)、并发滑块在 1 路;用例可用 util / ctxIdx 覆盖。
@@ -922,6 +927,40 @@ function runIndex(lang = "zh-Hans") {
   return { fail, nCards, nRows: rows.length, nTh, els };
 }
 
+// ---- concepts.html(ADR-0018)----
+// 关键概念页的正文全由 inline script 现算。这里断言三个正文容器非空、没有 undefined / NaN,
+// 并取回它导出的 window.CONCEPT_CHECKS —— 页面上举例用的数,下面拿去跟引擎(app.html)对账。
+function runConcepts(lang = "zh-Hans") {
+  const cxHtml = fs.readFileSync(path.join(ROOT, "concepts.html"), "utf8");
+  const cxInline = [...cxHtml.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+  if (cxInline.length !== 2)
+    throw new Error(`concepts.html 的 inline script 结构变了:${cxInline.length} 个,期望 2 个`);
+  const els = new Map();
+  global.document = {
+    getElementById(id) { if (!els.has(id)) els.set(id, mkEl(id)); return els.get(id); },
+    querySelectorAll: () => [], addEventListener() {}, body: mkEl("body"),
+    documentElement: { dataset: {} }, title: "", write: docWrite,
+  };
+  global.location = { search: `?lang=${lang}` };
+  global.localStorage = { getItem: () => null, setItem() {} };
+  global.matchMedia = () => ({ matches: false });
+  global.window = global;
+  delete global.CONCEPT_CHECKS;
+  eval(cxInline[0]);
+  for (const s of cxSrcs) eval(fs.readFileSync(path.join(ROOT, s), "utf8"));
+  eval(cxInline[1]);
+  const fail = [];
+  for (const id of ["cx-parallel", "cx-attention", "cx-memory", "foot", "model-nav"]) {
+    const t = String(els.get(id)?.innerHTML ?? "") + String(els.get(id)?.textContent ?? "");
+    if (!t.trim()) fail.push(`空容器:${id}`);
+    for (const b of ["undefined", "NaN"]) if (t.includes(b)) fail.push(`${id} 里出现了 ${b}`);
+  }
+  fail.push(...checkNavigation(els));
+  const checks = global.CONCEPT_CHECKS || [];
+  if (!checks.length) fail.push("没有导出 CONCEPT_CHECKS,页面上的数无法与引擎对账");
+  return { fail, els, checks };
+}
+
 // ---- 界面语言(ADR-0015)----
 // 四组检查,各抓一种错法:
 //   (1) 静态标记:页面里每一段可见的中文都要有英文(data-en / data-en-title / data-en-aria-label),否则英文页面上会露出中文;
@@ -1068,6 +1107,21 @@ for (const c of CASES) {
       + (c.roof ? ` · roofline ${Number(probe[0].roof.stepMs).toPrecision(3)} ms ${probe[0].roof.regime}` : ""));
   }
 }
+// 关键概念页上的数与引擎对账(ADR-0018):有 bf16 的项按普通用例跑(B/token + 路数);
+// 只有 bytes 的项在该模型的默认切分下比 B/token
+const cx = runConcepts();
+let cxBad = cx.fail.length;
+for (const m of cx.fail) console.error(`✗ concepts.html:${m}`);
+for (const k of cx.checks) {
+  const md = REG.models[k.model];
+  const c = k.bf16 ? { model: k.model, label: k.label, state: k.state, expect: { bf16: k.bf16 } }
+    : { model: k.model, label: k.label, expect: {},
+        state: { instId: md.defaultInstance, ...md.defaultParallel, neFmt: md.nonExpertFormats[0].id, expFmt: md.quantFormat } };
+  const { fail, probe } = run(c);
+  if (!k.bf16 && probe[0].bytesPerToken !== k.bytes) fail.push(`B/token 页面上是 ${k.bytes},引擎是 ${probe[0].bytesPerToken}`);
+  if (fail.length) { cxBad++; console.error(`✗ concepts.html · ${k.label}`); for (const m of fail) console.error(`    ${m}`); }
+  else console.log(`✓ concepts.html · ${k.label} — 与引擎一致(${k.bf16 ? `${k.bf16[0]} B/token、${k.bf16[1]} 路` : `${k.bytes} B/token`})`);
+}
 // 放在用例之后:runIndex 会重建 global.document,此时已经没人用了
 const idx = runIndex();
 if (idx.fail.length) {
@@ -1079,12 +1133,14 @@ if (idx.fail.length) {
 
 // 界面语言(ADR-0015)
 const i18nFail = [];
-for (const f of ["app.html", "index.html"]) i18nFail.push(...checkStaticMarkup(f));
+for (const f of ["app.html", "index.html", "concepts.html"]) i18nFail.push(...checkStaticMarkup(f));
 i18nFail.push(...checkDataTranslations());
 for (const lang of ["en", "zh-Hant"]) {
   for (const id of Object.keys(REG.models)) i18nFail.push(...runLang(id, lang).map(m => `${lang} · ${id}:${m}`));
   const ix = runIndex(lang);
   i18nFail.push(...ix.fail.map(m => `${lang} · index.html:${m}`), ...langLeftovers(ix.els, lang).slice(0, 8).map(m => `${lang} · index.html:${m}`));
+  const cl = runConcepts(lang);
+  i18nFail.push(...cl.fail.map(m => `${lang} · concepts.html:${m}`), ...langLeftovers(cl.els, lang).slice(0, 8).map(m => `${lang} · concepts.html:${m}`));
 }
 i18nFail.push(...checkLangDetection());
 if (i18nFail.length) {
@@ -1094,11 +1150,12 @@ if (i18nFail.length) {
   console.log(`✓ 界面语言 — 静态标记全部有英文 · 数据文件中英数字逐个一致 · ${Object.keys(REG.models).length} 个模型 + 首页在 EN / 繁体下渲染干净 · 语言判定 10 种情形`);
 }
 
-if (bad || idx.fail.length || i18nFail.length) {
+if (bad || cxBad || idx.fail.length || i18nFail.length) {
   if (bad) console.error(`\n✗ ${bad}/${CASES.length} 个用例失败`);
+  if (cxBad) console.error(`✗ concepts.html 检查失败(${cxBad} 处)`);
   if (idx.fail.length) console.error("✗ index.html 渲染检查失败");
   if (i18nFail.length) console.error(`✗ 界面语言检查失败(${i18nFail.length} 处)`);
   process.exit(1);
 }
-console.log(`\n✓ ${CASES.length} 个用例全过 · ${REQUIRED.length} 个容器非空 · index.html 渲染自洽 · `
+console.log(`\n✓ ${CASES.length} 个用例全过 · ${REQUIRED.length} 个容器非空 · index.html 渲染自洽 · concepts.html ${cx.checks.length} 个数与引擎一致 · `
   + `${modelSrcs.length} 个模型(${modelSrcs.map(s => path.basename(s, ".js")).join(", ")})`);
